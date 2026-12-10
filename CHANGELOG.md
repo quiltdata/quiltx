@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- quiltx now shares Quilt's API-key store (OS keyring service `quilt`, or `api-keys.json` in quilt3's data directory) and registry sign-in through the `quilt-auth` crate, so keys from earlier releases need one new `quiltx catalog login`. `QUILT_API_KEY` applies only when `QUILT_REGISTRY_URL` names its registry, and `--insecure` is only for a literal loopback address ([#165](https://github.com/quiltdata/quiltx/pull/165))
 - Building quiltx from source (the sdist, or a checkout) now needs Rust 1.99 or newer, the same as the rest of the Quilt Rust code. The `quiltx-core` crate uses the 2024 edition, and a checkout pins Rust 1.100.0 in `rust-toolchain.toml`, which CI and the release wheels build with
 - Under the hood, `quiltx-core` takes catalog-name normalization and credential-location rules from the `quilt-auth` crate, which quilt-rs shares, instead of carrying its own copy. A source build fetches that crate from crates.io
 - The `quiltx-core` Rust crate has a `python` cargo feature, on by default, that holds PyO3, `quilt-auth` and every module. With `default-features = false` the crate builds empty. The wheel and the `quiltx._core` module are unchanged
