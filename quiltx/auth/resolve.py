@@ -107,7 +107,8 @@ def _select(
     if not explicit:
         explicit = env_api_key(catalog)
         source = "env"
-    keyring = None if skip_keyring else credentials.keyring_backend()
+    # An explicit key never reads the store, so it must not start the keyring.
+    keyring = None if skip_keyring or explicit else credentials.keyring_backend()
     selected = _native.select_key(catalog.catalog_name, explicit, skip_keyring, keyring)
     if selected is None:
         return None

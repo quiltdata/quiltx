@@ -142,6 +142,10 @@ def test_a_blank_flag_falls_through_and_a_whitespace_one_is_refused():
 
 
 def test_an_explicit_key_does_not_read_the_store(monkeypatch):
+    def no_keyring():
+        raise AssertionError("started the keyring")
+
+    monkeypatch.setattr(credentials, "keyring_backend", no_keyring)
     corrupt_store()
     assert auth.resolve_cli(catalog(), cli_args("qk_flag")) == ("qk_flag", "flag")
     assert auth.resolve_api(catalog(), api_key="qk_kw") == ("qk_kw", "flag")

@@ -23,6 +23,13 @@ from quiltx.auth import _native
 QUILT_CREDENTIALS_METHOD = "quiltx-registry"
 
 
+class _FailClosedCredentials(RefreshableCredentials):
+    # botocore swallows a failed refresh inside the advisory window and keeps
+    # the cached credentials; with the windows equal, every refresh is
+    # mandatory, so a failed vend always raises.
+    _advisory_refresh_timeout = RefreshableCredentials._mandatory_refresh_timeout
+
+
 class RegistryKeyProvider(CredentialProvider):
     METHOD = QUILT_CREDENTIALS_METHOD
     CANONICAL_NAME = "QuiltxRegistry"
@@ -32,7 +39,7 @@ class RegistryKeyProvider(CredentialProvider):
         self._context = context
 
     def load(self) -> RefreshableCredentials:
-        return RefreshableCredentials.create_from_metadata(
+        return _FailClosedCredentials.create_from_metadata(
             metadata=_native.vend(self._context),
             refresh_using=lambda: _native.vend(self._context),
             method=self.METHOD,

@@ -65,6 +65,9 @@ def test_quilt_auth_dir_is_the_store(tmp_path, monkeypatch):
     assert (tmp_path / "api-keys.json").is_file()
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="XDG_DATA_HOME is Linux-only"
+)
 def test_the_old_quiltx_store_is_not_read(tmp_path, monkeypatch):
     # No migration: a key in the old store is not a key in the new one.
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))

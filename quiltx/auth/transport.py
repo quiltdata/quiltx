@@ -46,11 +46,13 @@ def execute(
         url, data=body, headers=dict(headers), method=method
     )
     try:
-        with _opener().open(request, timeout=TIMEOUT_SECONDS) as response:
-            return response.status, response.geturl(), response.read()
-    except urllib.error.HTTPError as exc:
-        with exc:
-            return exc.code, exc.geturl() or url, exc.read()
+        try:
+            with _opener().open(request, timeout=TIMEOUT_SECONDS) as response:
+                return response.status, response.geturl(), response.read()
+        except urllib.error.HTTPError as exc:
+            # Reading the error body can fail too; the outer handlers catch it.
+            with exc:
+                return exc.code, exc.geturl() or url, exc.read()
     except urllib.error.URLError as exc:
         return f"could not reach {url}: {exc.reason}"
     except (OSError, http.client.HTTPException) as exc:

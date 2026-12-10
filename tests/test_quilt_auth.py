@@ -295,6 +295,40 @@ def test_a_rejected_refresh_fails_closed(fake_registry, ambient_aws) -> None:
         creds.get_frozen_credentials()
 
 
+def test_no_refresh_is_attempted_whose_failure_could_be_swallowed(
+    fake_registry, ambient_aws
+) -> None:
+    # 12 minutes left is inside botocore's default advisory-only window, where
+    # a failed refresh is ignored. No refresh runs there, so none is ignored.
+    fake_registry.answer(
+        "GET", VEND, body=fake_registry.vend_body("ASIAOLD", _in(12 * 60))
+    )
+    fake_registry.answer("GET", VEND, status=401, body={})
+    creds = session.catalog_botocore_session(_context(fake_registry)).get_credentials()
+    assert creds.get_frozen_credentials().access_key == "ASIAOLD"
+    assert len(fake_registry.bearers(VEND)) == 1
+
+
+def test_a_cut_error_body_is_unreachable(monkeypatch) -> None:
+    import http.client
+    import io
+    import urllib.error
+
+    from quiltx.auth import transport
+
+    class CutBody(io.BytesIO):
+        def read(self, *_args):
+            raise http.client.IncompleteRead(b"partial")
+
+    class ErrorOpener:
+        def open(self, request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 500, "x", {}, CutBody())
+
+    monkeypatch.setattr(transport, "_opener", ErrorOpener)
+    with pytest.raises(errors.RegistryUnreachable):
+        _native.vend(_native.KeyContext("http://127.0.0.1:9", KEY, insecure=True))
+
+
 def test_a_failed_first_vend_fails_closed(fake_registry, ambient_aws) -> None:
     fake_registry.answer("GET", VEND, status=500, body={})
     with pytest.raises(errors.RegistryFailure):
