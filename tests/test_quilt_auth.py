@@ -1,316 +1,326 @@
-"""Tests for the U/P -> qk_ API-key bootstrap chain."""
+"""Registry protocol, transport and vended credentials, against a loopback
+catalog and registry (``fake_registry``)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
-from typing import Any
+from pathlib import Path
 
 import pytest
 
+from quiltx.auth import _native, errors, session
 from quiltx.auth import registry as quilt_auth
 
-
-def _make_post_json_stub(
-    routes: dict[str, Any],
-) -> tuple[Any, list[dict[str, Any]]]:
-    """Return (stub, calls) where stub honours ``routes`` keyed by URL.
-
-    Each route value is either:
-      - a dict response, returned as-is, or
-      - an Exception, raised when the URL is POSTed to.
-    """
-    calls: list[dict[str, Any]] = []
-
-    def stub(url: str, payload: dict[str, Any], *, bearer: str | None = None):
-        calls.append({"url": url, "payload": payload, "bearer": bearer})
-        if url not in routes:
-            raise AssertionError(f"unexpected POST to {url}")
-        result = routes[url]
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    return stub, calls
+KEY = "qk_Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4"
+VEND = "/api/auth/get_credentials"
 
 
-def _make_post_form_stub(
-    routes: dict[str, Any],
-) -> tuple[Any, list[dict[str, Any]]]:
-    """Like ``_make_post_json_stub`` but for the form-encoded ``_post_form``."""
-    calls: list[dict[str, Any]] = []
-
-    def stub(url: str, payload: dict[str, Any]):
-        calls.append({"url": url, "payload": payload})
-        if url not in routes:
-            raise AssertionError(f"unexpected POST to {url}")
-        result = routes[url]
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    return stub, calls
+def _in(seconds: int) -> str:
+    when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)
+    return when.isoformat(timespec="seconds")
 
 
-def test_acquire_refresh_token_happy(monkeypatch) -> None:
-    stub, calls = _make_post_json_stub(
-        {"https://catalog.example.com/api/login": {"refresh_token": "rt-abc"}}
+def _context(fake_registry, key: str = KEY) -> _native.KeyContext:
+    return _native.KeyContext(fake_registry.url, key, insecure=True)
+
+
+# --- discovery and endpoint binding -----------------------------------------
+
+
+def test_the_registry_is_the_one_config_json_names(fake_registry) -> None:
+    fake_registry.answer(
+        "GET", "/config.json", body={"registryUrl": "http://127.0.0.2:8080/prefix"}
     )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    rt = quilt_auth.acquire_refresh_token(
-        "https://catalog.example.com", "admin", "hunter2"
+    assert (
+        quilt_auth.resolve_registry_url(fake_registry.url, insecure=True)
+        == "http://127.0.0.2:8080/prefix"
     )
-    assert rt == "rt-abc"
-    assert calls[0]["payload"] == {"username": "admin", "password": "hunter2"}
+    assert fake_registry.requests[0]["headers"].get("Authorization") is None
 
 
-def test_acquire_refresh_token_missing_token_raises(monkeypatch) -> None:
-    stub, _ = _make_post_json_stub(
-        {"https://catalog.example.com/api/login": {"foo": "bar"}}
+@pytest.mark.parametrize(
+    "status, body",
+    [(200, {}), (200, {"registryUrl": ""}), (404, {}), (500, {})],
+)
+def test_failed_discovery_is_an_error_not_a_fallback(
+    fake_registry, status, body
+) -> None:
+    fake_registry.answer("GET", "/config.json", status=status, body=body)
+    with pytest.raises(errors.InvalidRegistryEndpoint):
+        quilt_auth.resolve_registry_url(fake_registry.url, insecure=True)
+
+
+def test_a_redirected_discovery_is_refused_unfollowed(fake_registry) -> None:
+    fake_registry.answer(
+        "GET", "/config.json", status=302, headers={"Location": "/elsewhere"}
     )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    with pytest.raises(quilt_auth.CatalogAuthError, match="No refresh_token"):
-        quilt_auth.acquire_refresh_token(
-            "https://catalog.example.com", "admin", "hunter2"
-        )
+    with pytest.raises(errors.InvalidRegistryEndpoint, match="redirect"):
+        quilt_auth.resolve_registry_url(fake_registry.url, insecure=True)
+    assert [r["path"] for r in fake_registry.requests] == ["/config.json"]
 
 
-def test_acquire_refresh_token_sso_error_propagates(monkeypatch) -> None:
-    """SSO-only catalog rejects /api/login; surface its body to the caller."""
-    sso_err = quilt_auth.CatalogAuthError(
-        "Auth request to https://catalog.example.com/api/login failed (401): "
-        '{"error": "SSO login required"}'
+def test_plain_http_needs_the_opt_in(fake_registry) -> None:
+    with pytest.raises(errors.InvalidInput, match="https"):
+        quilt_auth.resolve_registry_url(fake_registry.url)
+    assert fake_registry.requests == []
+
+
+def test_localhost_is_refused_naming_the_literal_address() -> None:
+    with pytest.raises(errors.InvalidInput, match="127.0.0.1"):
+        quilt_auth.resolve_registry_url("http://localhost:3000", insecure=True)
+
+
+def test_a_registry_on_another_host_must_be_loopback_too(fake_registry) -> None:
+    fake_registry.answer(
+        "GET", "/config.json", body={"registryUrl": "http://registry.example.com"}
     )
-    stub, _ = _make_post_json_stub({"https://catalog.example.com/api/login": sso_err})
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    with pytest.raises(quilt_auth.CatalogAuthError, match="SSO login required"):
-        quilt_auth.acquire_refresh_token(
-            "https://catalog.example.com", "admin", "hunter2"
-        )
+    with pytest.raises(errors.InvalidRegistryEndpoint, match="127.0.0.0/8"):
+        quilt_auth.resolve_registry_url(fake_registry.url, insecure=True)
 
 
-def test_exchange_refresh_token_for_access_token(monkeypatch) -> None:
-    """``/api/token`` is form-encoded; the JSON helper is the wrong tool here."""
-    stub, calls = _make_post_form_stub(
-        {"https://catalog.example.com/api/token": {"access_token": "at-xyz"}}
-    )
-    monkeypatch.setattr(quilt_auth, "_post_form", stub)
-    at = quilt_auth.exchange_refresh_token_for_access_token(
-        "https://catalog.example.com", "rt-abc"
-    )
-    assert at == "at-xyz"
-    assert calls[0]["payload"] == {"refresh_token": "rt-abc"}
+# --- sign-in, minting and validation ----------------------------------------
 
 
-def test_create_api_key_happy(monkeypatch) -> None:
-    stub, calls = _make_post_json_stub(
-        {
-            "https://catalog.example.com/graphql": {
-                "data": {
-                    "apiKeyCreate": {
-                        "__typename": "APIKeyCreated",
-                        "apiKey": {
-                            "id": "ak-1",
-                            "name": "quiltx-host-20260504",
-                            "expiresAt": "2027-05-04T00:00:00Z",
-                        },
-                        "secret": "qk_thesecret",
-                    }
-                }
+def _created(secret: str) -> dict:
+    return {
+        "data": {
+            "apiKeyCreate": {
+                "__typename": "APIKeyCreated",
+                "apiKey": {
+                    "id": "ak",
+                    "name": "n",
+                    "expiresAt": "2027-05-04T00:00:00Z",
+                },
+                "secret": secret,
             }
         }
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    result = quilt_auth.create_api_key(
-        "https://catalog.example.com",
-        "at-xyz",
-        name="quiltx-host-20260504",
-        expires_in_days=365,
-    )
-    assert result["secret"] == "qk_thesecret"
-    assert result["expires_at"] == "2027-05-04T00:00:00Z"
-    # GraphQL: bearer + camelCase variables.
-    assert calls[0]["bearer"] == "at-xyz"
-    assert calls[0]["payload"]["variables"] == {
-        "input": {"name": "quiltx-host-20260504", "expiresInDays": 365}
     }
 
 
-def test_create_api_key_invalid_input(monkeypatch) -> None:
-    stub, _ = _make_post_json_stub(
-        {
-            "https://catalog.example.com/graphql": {
-                "data": {
-                    "apiKeyCreate": {
-                        "__typename": "InvalidInput",
-                        "errors": [{"path": "name", "message": "name in use"}],
-                    }
-                }
-            }
-        }
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    with pytest.raises(quilt_auth.CatalogAuthError, match="rejected apiKeyCreate"):
-        quilt_auth.create_api_key(
-            "https://catalog.example.com", "at", name="dup", expires_in_days=90
-        )
-
-
-def test_create_api_key_graphql_top_level_errors(monkeypatch) -> None:
-    stub, _ = _make_post_json_stub(
-        {
-            "https://catalog.example.com/graphql": {
-                "errors": [{"message": "Unauthorized"}]
-            }
-        }
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    with pytest.raises(quilt_auth.CatalogAuthError, match="GraphQL errors"):
-        quilt_auth.create_api_key(
-            "https://catalog.example.com", "at", name="x", expires_in_days=90
-        )
-
-
-def _stub_registry(monkeypatch, mapping: dict[str, str]) -> None:
-    """Stub resolve_registry_url with a catalog->registry lookup."""
-    monkeypatch.setattr(
-        quilt_auth, "resolve_registry_url", lambda catalog_url: mapping[catalog_url]
-    )
-
-
-def test_resolve_registry_url_from_config(monkeypatch) -> None:
-    monkeypatch.setattr(
-        quilt_auth,
-        "_get_json",
-        lambda url: (
-            {"registryUrl": "https://reg.example.com/"}
-            if url == "https://catalog.example.com/config.json"
-            else (_ for _ in ()).throw(AssertionError(f"unexpected GET {url}"))
-        ),
-    )
-    assert (
-        quilt_auth.resolve_registry_url("https://catalog.example.com")
-        == "https://reg.example.com"
-    )
-
-
-def test_resolve_registry_url_falls_back_when_missing(monkeypatch) -> None:
-    monkeypatch.setattr(quilt_auth, "_get_json", lambda url: {})
-    assert quilt_auth.resolve_registry_url("http://localhost/") == "http://localhost"
-
-
-def test_validate_api_key_happy(monkeypatch) -> None:
-    _stub_registry(
-        monkeypatch, {"https://catalog.example.com": "https://reg.example.com"}
-    )
-    stub, calls = _make_post_json_stub(
-        {"https://reg.example.com/graphql": {"data": {"apiKeysList": {"apiKeys": []}}}}
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    quilt_auth.validate_api_key("https://catalog.example.com", "qk_test")
-    assert calls[0]["bearer"] == "qk_test"
-
-
-def test_validate_api_key_rejected(monkeypatch) -> None:
-    _stub_registry(
-        monkeypatch, {"https://catalog.example.com": "https://reg.example.com"}
-    )
-    stub, _ = _make_post_json_stub(
-        {"https://reg.example.com/graphql": {"errors": [{"message": "Unauthorized"}]}}
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    with pytest.raises(quilt_auth.CatalogAuthError, match="rejected API key"):
-        quilt_auth.validate_api_key("https://catalog.example.com", "qk_bad")
-
-
-def test_validate_api_key_transport_error_propagates(monkeypatch) -> None:
-    """A 401 from the catalog (auth_request failure) surfaces as CatalogAuthError."""
-    _stub_registry(
-        monkeypatch, {"https://catalog.example.com": "https://reg.example.com"}
-    )
-    stub, _ = _make_post_json_stub(
-        {
-            "https://reg.example.com/graphql": quilt_auth.CatalogAuthError(
-                "Auth request to https://reg.example.com/graphql failed (401): "
-                "Unauthorized"
-            )
-        }
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", stub)
-    with pytest.raises(quilt_auth.CatalogAuthError, match="401"):
-        quilt_auth.validate_api_key("https://catalog.example.com", "qk_bad")
-
-
-def test_bootstrap_api_key_full_chain(monkeypatch) -> None:
-    """End-to-end: U/P -> refresh -> access -> qk_ secret."""
-    _stub_registry(
-        monkeypatch, {"https://catalog.example.com": "https://reg.example.com"}
-    )
-    json_stub, json_calls = _make_post_json_stub(
-        {
-            "https://reg.example.com/api/login": {"refresh_token": "rt"},
-            "https://reg.example.com/graphql": {
-                "data": {
-                    "apiKeyCreate": {
-                        "__typename": "APIKeyCreated",
-                        "apiKey": {
-                            "id": "ak",
-                            "name": "quiltx-host",
-                            "expiresAt": "2027-05-04T00:00:00Z",
-                        },
-                        "secret": "qk_realdeal",
-                    }
-                }
-            },
-        }
-    )
-    form_stub, form_calls = _make_post_form_stub(
-        {"https://reg.example.com/api/token": {"access_token": "at"}}
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", json_stub)
-    monkeypatch.setattr(quilt_auth, "_post_form", form_stub)
+def test_password_sign_in_mints_a_key_with_the_access_token(fake_registry) -> None:
+    fake_registry.answer("POST", "/api/login", body={"access_token": "at-xyz"})
+    fake_registry.answer("POST", "/graphql", body=_created("qk_minted"))
     out = quilt_auth.bootstrap_api_key(
-        "https://catalog.example.com",
-        username="admin",
-        password="hunter2",
-        name="quiltx-host",
-        expires_in_days=365,
-    )
-    assert out["secret"] == "qk_realdeal"
-    # Hits login (json), token (form), graphql (json) in order on the registry host.
-    assert [c["url"].rsplit("/", 1)[-1] for c in json_calls] == ["login", "graphql"]
-    assert [c["url"].rsplit("/", 1)[-1] for c in form_calls] == ["token"]
-    all_calls = json_calls + form_calls
-    assert all(c["url"].startswith("https://reg.example.com/") for c in all_calls)
-
-
-def test_bootstrap_api_key_works_against_insecure_localhost(monkeypatch) -> None:
-    """--insecure path: catalog_url is http://localhost; chain composes the same."""
-    _stub_registry(monkeypatch, {"http://localhost": "http://localhost"})
-    json_stub, json_calls = _make_post_json_stub(
-        {
-            "http://localhost/api/login": {"refresh_token": "rt"},
-            "http://localhost/graphql": {
-                "data": {
-                    "apiKeyCreate": {
-                        "__typename": "APIKeyCreated",
-                        "apiKey": {"id": "ak", "name": "n", "expiresAt": None},
-                        "secret": "qk_local",
-                    }
-                }
-            },
-        }
-    )
-    form_stub, _ = _make_post_form_stub(
-        {"http://localhost/api/token": {"access_token": "at"}}
-    )
-    monkeypatch.setattr(quilt_auth, "_post_json", json_stub)
-    monkeypatch.setattr(quilt_auth, "_post_form", form_stub)
-    out = quilt_auth.bootstrap_api_key(
-        "http://localhost",
+        fake_registry.url,
         username="admin",
         password="hunter2",
         name="n",
         expires_in_days=90,
+        insecure=True,
     )
-    assert out["secret"] == "qk_local"
-    assert json_calls[0]["url"].startswith("http://localhost/")
+    assert out == {
+        "secret": "qk_minted",
+        "name": "n",
+        "expires_at": "2027-05-04T00:00:00Z",
+    }
+    login, mint = fake_registry.requests[1:]
+    assert json.loads(login["body"]) == {"username": "admin", "password": "hunter2"}
+    assert mint["headers"]["Authorization"] == "Bearer at-xyz"
+    assert json.loads(mint["body"])["variables"] == {
+        "input": {"name": "n", "expiresInDays": 90}
+    }
+
+
+def test_a_rejected_password_is_credentials_rejected(fake_registry) -> None:
+    fake_registry.answer("POST", "/api/login", status=401, body={"message": "SSO"})
+    with pytest.raises(errors.CredentialsRejected):
+        quilt_auth.bootstrap_api_key(
+            fake_registry.url,
+            username="admin",
+            password="hunter2",
+            name="n",
+            expires_in_days=90,
+            insecure=True,
+        )
+
+
+def test_a_refused_mint_is_invalid_input(fake_registry) -> None:
+    fake_registry.answer("POST", "/api/login", body={"access_token": "at"})
+    fake_registry.answer(
+        "POST",
+        "/graphql",
+        body={"data": {"apiKeyCreate": {"__typename": "InvalidInput", "errors": []}}},
+    )
+    with pytest.raises(errors.InvalidInput, match="apiKeyCreate"):
+        quilt_auth.bootstrap_api_key(
+            fake_registry.url,
+            username="a",
+            password="b",
+            name="dup",
+            expires_in_days=90,
+            insecure=True,
+        )
+
+
+def test_a_browser_code_is_redeemed_then_minted(fake_registry) -> None:
+    fake_registry.answer("POST", "/api/token", body={"access_token": "at-code"})
+    fake_registry.answer("POST", "/graphql", body=_created("qk_from_code"))
+    out = quilt_auth.bootstrap_api_key_from_code(
+        fake_registry.url, code="pasted", name="n", expires_in_days=30, insecure=True
+    )
+    assert out["secret"] == "qk_from_code"
+    (redeemed,) = [r for r in fake_registry.requests if r["path"] == "/api/token"]
+    # The page's code is the registry's refresh token, sent as a form field.
+    assert redeemed["body"] == b"refresh_token=pasted"
+    assert redeemed["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
+    assert fake_registry.requests[-1]["headers"]["Authorization"] == "Bearer at-code"
+
+
+def test_validation_sends_the_key_to_the_registry_only(fake_registry) -> None:
+    fake_registry.answer("POST", "/graphql", body={"data": {"me": {"name": "u"}}})
+    quilt_auth.validate_api_key(fake_registry.url, KEY, insecure=True)
+    assert fake_registry.bearers("/config.json") == [None]
+    assert fake_registry.bearers("/graphql") == [f"Bearer {KEY}"]
+
+
+def test_a_rejected_key_fails_validation(fake_registry) -> None:
+    fake_registry.answer("POST", "/graphql", status=401, body={})
+    with pytest.raises(errors.ApiKeyRejected):
+        quilt_auth.validate_api_key(fake_registry.url, KEY, insecure=True)
+
+
+# --- vending ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status, body, error",
+    [
+        (401, {"message": "Invalid or expired API key"}, errors.ApiKeyRejected),
+        (400, {"error_code": "NoRole", "message": "no role"}, errors.NoRole),
+        (500, {"error_code": "AWSError"}, errors.RegistryFailure),
+        (200, {"AccessKeyId": "k"}, errors.InvalidRegistryResponse),
+        (200, b"<html>", errors.InvalidRegistryResponse),
+    ],
+)
+def test_vend_failures_are_typed(fake_registry, status, body, error) -> None:
+    fake_registry.answer("GET", VEND, status=status, body=body)
+    with pytest.raises(error) as raised:
+        _native.vend(_context(fake_registry))
+    assert KEY not in str(raised.value)
+
+
+def test_an_unreachable_registry_is_typed() -> None:
+    context = _native.KeyContext("http://127.0.0.1:9", KEY, insecure=True)
+    with pytest.raises(errors.RegistryUnreachable):
+        _native.vend(context)
+
+
+def test_a_cut_answer_is_unreachable_and_requests_time_out(monkeypatch) -> None:
+    import http.client
+
+    from quiltx.auth import transport
+
+    timeouts: list[object] = []
+
+    class CutOpener:
+        def open(self, request, timeout=None):
+            timeouts.append(timeout)
+            raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(transport, "_opener", CutOpener)
+    with pytest.raises(errors.RegistryUnreachable):
+        _native.vend(_native.KeyContext("http://127.0.0.1:9", KEY, insecure=True))
+    assert timeouts == [transport.TIMEOUT_SECONDS]
+
+
+def test_a_redirected_vend_is_refused_and_not_followed(fake_registry) -> None:
+    fake_registry.answer(
+        "GET", VEND, status=307, headers={"Location": "/stolen"}, body={}
+    )
+    with pytest.raises(errors.InvalidRegistryResponse, match="redirect"):
+        _native.vend(_context(fake_registry))
+    assert "/stolen" not in [r["path"] for r in fake_registry.requests]
+
+
+def test_two_keys_for_one_registry_each_send_their_own(fake_registry) -> None:
+    fake_registry.answer("GET", VEND, body=fake_registry.vend_body("ASIA1", _in(3600)))
+    _native.vend(_context(fake_registry, "qk_first"))
+    _native.vend(_context(fake_registry, "qk_second"))
+    assert fake_registry.bearers(VEND) == ["Bearer qk_first", "Bearer qk_second"]
+
+
+def test_a_context_never_shows_its_key(fake_registry) -> None:
+    assert KEY not in repr(_context(fake_registry))
+
+
+def test_a_key_without_the_qk_prefix_is_refused_unsent(fake_registry) -> None:
+    with pytest.raises(errors.InvalidInput):
+        _native.KeyContext(fake_registry.url, "not-a-key", insecure=True)
+
+
+# --- the botocore provider ----------------------------------------------------
+
+
+@pytest.fixture
+def ambient_aws(monkeypatch, tmp_path) -> Path:
+    """A working-looking ambient AWS profile, and a HOME to watch for writes."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAAMBIENTAMBIENT00")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path
+
+
+def test_the_session_uses_vended_credentials_only(fake_registry, ambient_aws) -> None:
+    fake_registry.answer(
+        "GET", VEND, body=fake_registry.vend_body("ASIAONE", _in(3600))
+    )
+    creds = session.catalog_botocore_session(_context(fake_registry)).get_credentials()
+    frozen = creds.get_frozen_credentials()
+    assert (frozen.access_key, frozen.secret_key, frozen.token) == (
+        "ASIAONE",
+        "secret-ASIAONE",
+        "token-ASIAONE",
+    )
+    assert creds.method == session.QUILT_CREDENTIALS_METHOD
+    assert list(ambient_aws.iterdir()) == []
+
+
+def test_expiry_vends_again_through_the_same_key(fake_registry, ambient_aws) -> None:
+    fake_registry.answer("GET", VEND, body=fake_registry.vend_body("ASIAOLD", _in(60)))
+    fake_registry.answer(
+        "GET", VEND, body=fake_registry.vend_body("ASIANEW", _in(3600))
+    )
+    creds = session.catalog_botocore_session(_context(fake_registry)).get_credentials()
+    assert creds.get_frozen_credentials().access_key == "ASIANEW"
+    assert fake_registry.bearers(VEND) == [f"Bearer {KEY}", f"Bearer {KEY}"]
+    assert list(ambient_aws.iterdir()) == []
+
+
+def test_a_rejected_refresh_fails_closed(fake_registry, ambient_aws) -> None:
+    fake_registry.answer("GET", VEND, body=fake_registry.vend_body("ASIAOLD", _in(60)))
+    fake_registry.answer("GET", VEND, status=401, body={})
+    creds = session.catalog_botocore_session(_context(fake_registry)).get_credentials()
+    with pytest.raises(errors.ApiKeyRejected):
+        creds.get_frozen_credentials()
+
+
+def test_a_failed_first_vend_fails_closed(fake_registry, ambient_aws) -> None:
+    fake_registry.answer("GET", VEND, status=500, body={})
+    with pytest.raises(errors.RegistryFailure):
+        session.catalog_botocore_session(_context(fake_registry)).get_credentials()
+
+
+def test_the_account_comes_from_sts_with_vended_credentials(
+    fake_registry, ambient_aws, monkeypatch
+) -> None:
+    fake_registry.answer(
+        "GET", VEND, body=fake_registry.vend_body("ASIASTS", _in(3600))
+    )
+    fake_registry.answer(
+        "POST",
+        "/",
+        body=(
+            b'<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+            b"<GetCallerIdentityResult><Account>123456789012</Account>"
+            b"<Arn>arn:aws:sts::123456789012:assumed-role/r/s</Arn>"
+            b"<UserId>U</UserId></GetCallerIdentityResult>"
+            b"</GetCallerIdentityResponse>"
+        ),
+        headers={"Content-Type": "text/xml"},
+    )
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", fake_registry.url)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    assert session.catalog_sts_account_id(_context(fake_registry)) == "123456789012"
+    sts = [r for r in fake_registry.requests if r["path"] == "/"][0]
+    assert "Credential=ASIASTS/" in sts["headers"]["Authorization"]

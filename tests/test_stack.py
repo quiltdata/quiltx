@@ -78,15 +78,34 @@ def test_resolve_catalog_context_env_var(tmp_path, monkeypatch) -> None:
     assert ctx.source == "env"
 
 
-def test_resolve_catalog_context_insecure_localhost() -> None:
-    ctx = stack.resolve_catalog_context("localhost", insecure=True)
-    assert ctx.catalog_name == "localhost"
-    assert ctx.catalog_url == "http://localhost"
+def test_resolve_catalog_context_insecure_loopback() -> None:
+    ctx = stack.resolve_catalog_context("http://127.0.0.1:3000", insecure=True)
+    assert ctx.catalog_name == "127.0.0.1:3000"
+    assert ctx.catalog_url == "http://127.0.0.1:3000"
 
 
-def test_resolve_catalog_context_insecure_rejects_non_localhost() -> None:
-    with pytest.raises(ValueError, match="--insecure is only supported for localhost"):
-        stack.resolve_catalog_context("example.com", insecure=True)
+def test_insecure_is_refused_for_a_default_catalog_off_loopback(monkeypatch) -> None:
+    monkeypatch.setattr(stack, "_lookup_default_dns", lambda: "prod.example.com")
+    with pytest.raises(ValueError, match="only for a literal loopback"):
+        stack.resolve_catalog_context(insecure=True)
+
+
+@pytest.mark.parametrize(
+    "identity, folder",
+    [
+        ("example.com", "example.com"),
+        ("example.com:8443", "example.com_8443"),
+        ("[::1]:3000", "__1_3000"),
+    ],
+)
+def test_the_stack_cache_folder_is_a_portable_name(identity, folder) -> None:
+    assert stack._stack_payload_path(identity).parent.name == folder
+
+
+@pytest.mark.parametrize("catalog", ["example.com", "localhost"])
+def test_resolve_catalog_context_insecure_rejects_anything_else(catalog) -> None:
+    with pytest.raises(ValueError, match="only for a literal loopback.*127.0.0.1"):
+        stack.resolve_catalog_context(catalog, insecure=True)
 
 
 def test_resolve_catalog_context_raises_without_config(tmp_path, monkeypatch) -> None:

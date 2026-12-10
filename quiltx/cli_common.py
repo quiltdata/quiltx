@@ -35,16 +35,19 @@ def add_catalog_args(
             "--api-key",
             dest="api_key",
             metavar="QK_...",
-            help="Catalog API key (qk_...). Also accepted via QUILTX_API_KEY.",
+            help=(
+                "Catalog API key (qk_...). Also accepted via QUILT_API_KEY, "
+                "for the catalog whose registry is QUILT_REGISTRY_URL."
+            ),
         )
         parser.add_argument(
             "--insecure",
             action="store_true",
             default=False,
             help=(
-                "Allow http:// transport to localhost for testing local "
-                "catalog builds. Refused for any non-localhost target. "
-                "Never persisted."
+                "Allow plain http to a literal loopback catalog, such as "
+                "http://127.0.0.1:3000, for testing local catalog builds. "
+                "localhost is refused. Never persisted."
             ),
         )
     parser.add_argument(

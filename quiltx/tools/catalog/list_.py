@@ -6,6 +6,8 @@ import argparse
 import time
 from typing import Mapping
 
+from quiltx.auth.store import expiry_epoch
+
 # Spec [05 §7]: "EXPIRES SOON" is < 14 days from expires_at.
 _EXPIRES_SOON_WINDOW = 14 * 24 * 60 * 60
 
@@ -21,8 +23,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _status_for(entry: Mapping[str, object]) -> str:
-    expires_at = entry.get("expires_at")
-    if not isinstance(expires_at, (int, float)):
+    expires_at = expiry_epoch(entry.get("expires_at"))
+    if expires_at is None:
         return "UNKNOWN"
     delta = expires_at - _NOW()
     if delta < 0:
@@ -33,8 +35,8 @@ def _status_for(entry: Mapping[str, object]) -> str:
 
 
 def _valid_until_for(entry: Mapping[str, object]) -> str:
-    expires_at = entry.get("expires_at")
-    if not isinstance(expires_at, (int, float)):
+    expires_at = expiry_epoch(entry.get("expires_at"))
+    if expires_at is None:
         return "UNKNOWN"
     return time.strftime("%Y-%m-%d", time.gmtime(expires_at))
 
@@ -57,6 +59,10 @@ def main(argv: list[str] | None = None) -> int:
         print("No catalogs known on this machine.")
         return 0
 
+    # An entry that could not be read is None, and shows as UNKNOWN.
+    readable: list[tuple[str, Mapping[str, object]]] = [
+        (dns, entry or {}) for dns, entry in entries
+    ]
     rows = [
         (
             dns,
@@ -64,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
             _valid_until_for(entry),
             _status_for(entry),
         )
-        for dns, entry in entries
+        for dns, entry in readable
     ]
 
     headers = ("DNS", "KEY NAME", "VALID UNTIL", "STATUS")

@@ -1,109 +1,60 @@
-"""Registry-issued credentials for the active catalog.
+"""Registry-issued AWS credentials for an explicit API key.
 
-Mints temporary STS credentials from the catalog's registry and builds a
-botocore session that can only use them: the ambient AWS credential chain is
-never an acceptable substitute (issue #91). This is the one ``quiltx.auth``
-module that imports quilt3; every function does so locally, so tests that
-replace ``sys.modules["quilt3"]`` take effect.
-
-Moved out of ``quiltx.quilt3_facade`` unchanged; the facade re-exports these
-names, so ``quilt3_facade.catalog_sts_account_id()`` and
-``quilt3_facade.CatalogCredentialsError`` still work.
+A botocore session whose only credential provider vends from the registry
+through one bound key: each refresh vends again through the same binding,
+and a failed vend raises rather than falling back to cached or ambient AWS
+credentials (issue #91). Nothing is written to disk, and quilt3 is not
+involved.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from botocore.credentials import (
+    CredentialProvider,
+    CredentialResolver,
+    RefreshableCredentials,
+)
 
-class CatalogCredentialsError(RuntimeError):
-    """Raised when registry-issued credentials for the active catalog are absent.
+from quiltx.auth import _native
 
-    Never fall back to the ambient AWS credential chain in this case: the
-    resulting account ID would describe whatever profile happens to be
-    configured locally, not the catalog's control account (issue #91).
-    """
-
-
-# botocore method name reported by quilt3.session.QuiltProvider.
-QUILT_CREDENTIALS_METHOD = "quilt-registry"
+# botocore method name of the vended credentials.
+QUILT_CREDENTIALS_METHOD = "quiltx-registry"
 
 
-def _get_json(url: str) -> Any:
-    """GET *url* through quilt3's authenticated catalog session.
+class RegistryKeyProvider(CredentialProvider):
+    METHOD = QUILT_CREDENTIALS_METHOD
+    CANONICAL_NAME = "QuiltxRegistry"
 
-    Kept in Python so tests that replace ``quilt3.session`` keep working,
-    and so the API key bound by ``Catalog.ensure_auth`` is sent. Called
-    from Rust when minting STS credentials. A 4xx or 5xx response raises
-    ``CatalogCredentialsError`` naming the status and the registry URL.
-    """
-    import quilt3.session
+    def __init__(self, context: _native.KeyContext) -> None:
+        super().__init__()
+        self._context = context
 
-    response = quilt3.session.get_session().get(url)
-    status = getattr(response, "status_code", None)
-    if isinstance(status, int) and 400 <= status <= 599:
-        raise CatalogCredentialsError(f"registry {url} returned HTTP {status}")
-    return response.json()
-
-
-def _mint_registry_credentials() -> dict[str, str]:
-    """Fetch fresh STS credentials from the active catalog's registry.
-
-    Uses quilt3's authenticated HTTP session (the API key bound by
-    ``Catalog.ensure_auth``) against the registry selected through quilt3's
-    supported context-local resolver. The GET and payload mapping run in
-    Rust. Nothing is written to disk, and no cached or ambient credential
-    source can substitute for this call.
-    """
-    from quiltx.auth import _native
-    import quilt3.session
-
-    registry_url = quilt3.session.get_registry_url()
-    if not registry_url:
-        raise CatalogCredentialsError("no active catalog registry URL")
-    return _native.mint_registry_credentials(registry_url)
-
-
-def catalog_botocore_session() -> Any:
-    """Return a botocore session backed only by registry-issued credentials.
-
-    Raises ``CatalogCredentialsError`` when the active catalog will not mint
-    credentials, or when the resolved credentials did not come from quilt3's
-    ``QuiltProvider``.
-    """
-    import quilt3.session
-
-    try:
-        credentials = _mint_registry_credentials()
-    except CatalogCredentialsError:
-        raise
-    except Exception as exc:  # transport, auth, or quilt3 failure
-        raise CatalogCredentialsError(
-            f"catalog registry did not issue credentials: {exc}"
-        ) from exc
-
-    botocore_session = quilt3.session.create_botocore_session(credentials=credentials)
-    resolved = botocore_session.get_credentials()
-    method = getattr(resolved, "method", None)
-    if resolved is None or method != QUILT_CREDENTIALS_METHOD:
-        raise CatalogCredentialsError(
-            "refusing to use credentials from "
-            f"{method or 'the ambient AWS credential chain'}: expected "
-            f"quilt3's {QUILT_CREDENTIALS_METHOD} provider"
+    def load(self) -> RefreshableCredentials:
+        return RefreshableCredentials.create_from_metadata(
+            metadata=_native.vend(self._context),
+            refresh_using=lambda: _native.vend(self._context),
+            method=self.METHOD,
         )
-    return botocore_session
 
 
-def catalog_sts_account_id() -> str:
-    """Return the AWS account ID behind the active catalog's minted credentials.
+def catalog_botocore_session(context: _native.KeyContext) -> Any:
+    """A botocore session that can only use credentials *context* vends."""
+    import botocore.session
 
-    Uses quilt3's registry-issued temporary credentials — available to any
-    logged-in catalog user, no admin role required — and asks STS which
-    account they belong to: the catalog stack's control account.
+    session = botocore.session.Session()
+    session.register_component(
+        "credential_provider", CredentialResolver([RegistryKeyProvider(context)])
+    )
+    return session
 
-    Raises ``CatalogCredentialsError`` rather than answering for the local
-    AWS profile when the catalog does not mint credentials.
+
+def catalog_sts_account_id(context: _native.KeyContext) -> str:
+    """The AWS account behind *context*'s vended credentials.
+
+    Any catalog user can vend, so no admin role is needed; the account is the
+    catalog stack's control account.
     """
-    botocore_session = catalog_botocore_session()
-    sts_client = botocore_session.create_client("sts")
-    return str(sts_client.get_caller_identity()["Account"])
+    sts = catalog_botocore_session(context).create_client("sts")
+    return str(sts.get_caller_identity()["Account"])

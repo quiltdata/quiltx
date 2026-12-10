@@ -26,19 +26,30 @@ key, or the only path for SSO-only catalogs — see below). Both DNS names
 (`open.quiltdata.com`) and full URLs (`https://open.quiltdata.com/`) are
 accepted as `--catalog` arguments and normalized to the bare DNS.
 
+Keys go in the store Quilt's own clients share: the OS keyring (service
+`quilt`), or, where there is no keyring, an owner-only `api-keys.json` in
+quilt3's data directory. `QUILT_AUTH_DIR` moves the store. Keys saved by
+earlier quiltx releases are not carried over; sign in again.
+
 For CI, use `--no-store` to avoid keyring and plaintext-file persistence. The
 command prints only the minted key to stdout, so it can be captured for reuse:
 
 ```bash
-export QUILTX_API_KEY="$(
+export QUILT_API_KEY="$(
   printf '%s\n' "$CATALOG_PASSWORD" |
     uvx quiltx catalog login --catalog open.quiltdata.com \
       --username you@example.com --password-stdin --no-store
 )"
+# The registryUrl in https://open.quiltdata.com/config.json
+export QUILT_REGISTRY_URL="https://registry.example.com"
 ```
 
 Alternatively, set `QUILTX_PASSWORD` and omit `--password-stdin`. Status
 messages go to stderr; the API key is the only stdout output in no-store mode.
+
+`QUILT_API_KEY` is used only for a catalog whose registry has the same origin
+as `QUILT_REGISTRY_URL`, and is never sent to any other. Without
+`QUILT_REGISTRY_URL`, quiltx ignores `QUILT_API_KEY` with a warning.
 
 ### Tools
 
@@ -699,16 +710,18 @@ uvx quiltx catalog login --catalog quilt.example.com --username you@example.com
 ## Local catalog testing (`--insecure`)
 
 When developing against a local catalog build, pass `--insecure` to allow
-plain `http://localhost`:
+plain http to a literal loopback address:
 
 ```bash
-uvx quiltx catalog login --catalog localhost --insecure --username admin
-uvx quiltx catalog acl --catalog localhost --insecure config.yml
+uvx quiltx catalog login --catalog http://127.0.0.1:3000 --insecure --username admin
+uvx quiltx catalog acl --catalog http://127.0.0.1:3000 --insecure config.yml
 ```
 
-`--insecure` is **only** accepted when the catalog DNS resolves to
-`localhost`; any other target is rejected. The flag is never persisted —
-it must be passed on every command that hits the catalog.
+`--insecure` is **only** accepted for a literal `127.0.0.0/8` or `[::1]`
+catalog, and the registry its `config.json` names must be one too. `localhost`
+is refused, because another local process could take an absent catalog's port
+and receive the API key. The flag is never persisted — it must be passed on
+every command that hits the catalog.
 
 ## ECS
 

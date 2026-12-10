@@ -1,69 +1,82 @@
-"""Per-DNS API-key storage for quiltx.
+"""The API-key store QuiltX shares with Quilt's own clients.
 
-Backed by the ``keyring`` package (cross-platform). On Linux without a
-keyring backend, falls back to a file at
-``user_data_path("quiltx")/credentials.json`` with mode 0600 and a loud
-first-run warning.
+The store itself is quilt-auth's (through ``quiltx._core``): one key per
+catalog identity, in the OS keyring under the service ``quilt``, with
+``api-keys-index.json`` listing those, or in the owner-only fallback file
+``api-keys.json``. Both live in quilt3's data home,
+``platformdirs.user_data_dir("Quilt", "QuiltData")``, or in ``QUILT_AUTH_DIR``
+when that is set. An entry is ``{"api_key", "name", "expires_at"}``, the
+expiry being the registry's ISO-8601 ``expiresAt``.
 
-Storage shape (per keyring entry, JSON-encoded), per spec [05 §3]:
-    {"api_key": "qk_...", "name": <str|null>, "expires_at": <unix-ts|null>}
-
-``name`` and ``expires_at`` are nullable — the paste-only bootstrap leaves
-them ``null``. Future ``quiltx catalog login --create`` may populate them.
-
-Service name in keyring: ``quiltx``
-Username key: canonical DNS (e.g. ``nightly.quilttest.com``)
+This module supplies the keyring backend (the ``keyring`` package) and
+nothing else. A key is written only by an explicit save.
 """
 
 from __future__ import annotations
 
+import datetime as _dt
 import functools
 import sys
 from pathlib import Path
 from typing import TypedDict, cast
 
 from quiltx.auth import _native
+from quiltx.auth.errors import CredentialStoreError, InvalidInput
 
 
-class CredentialEntry(TypedDict, total=False):
+class CredentialEntry(TypedDict):
     api_key: str
     name: str | None
-    expires_at: int | None
+    expires_at: str | None
 
 
-# ---------------------------------------------------------------------------
-# Keyring backend detection
-# ---------------------------------------------------------------------------
+class _Keyring:
+    """The ``keyring`` package, in the shape quilt-auth calls."""
+
+    def get(self, service: str, account: str) -> str | None:
+        import keyring
+
+        return keyring.get_password(service, account)
+
+    def set(self, service: str, account: str, secret: str) -> None:
+        import keyring
+
+        keyring.set_password(service, account, secret)
+
+    def delete(self, service: str, account: str) -> None:
+        import keyring
+        from keyring.errors import PasswordDeleteError
+
+        try:
+            keyring.delete_password(service, account)
+        except PasswordDeleteError:
+            if keyring.get_password(service, account) is not None:
+                raise
 
 
 @functools.lru_cache(maxsize=None)
-def _keyring_available() -> bool:
-    """Return True if a real (non-fail) keyring backend is active.
+def keyring_backend() -> _Keyring | None:
+    """The keyring backend, or None on a machine without a usable one.
 
-    Cached because the backend cannot change at runtime and
-    ``keyring.get_keyring()`` may trigger D-Bus / OS-keychain
-    initialization on first call (per-op overhead is undesirable
-    since this is consulted on every get/store/delete/list).
+    Cached because ``keyring.get_keyring()`` may start D-Bus or the OS
+    keychain on first call.
     """
     try:
         import keyring
 
         backend = keyring.get_keyring()
-        # fail.Keyring and null.Keyring are both named just "Keyring";
-        # distinguish them by module so headless Linux falls back to the file.
-        module = type(backend).__module__
-        return module not in {"keyring.backends.fail", "keyring.backends.null"}
     except Exception:
-        return False
+        return None
+    # fail.Keyring and null.Keyring are both named just "Keyring"; tell them
+    # apart by module so a headless machine uses the file.
+    if type(backend).__module__ in {"keyring.backends.fail", "keyring.backends.null"}:
+        return None
+    return _Keyring()
 
 
-# ---------------------------------------------------------------------------
-# File-based fallback (Linux CI / no keyring backend)
-# ---------------------------------------------------------------------------
-
-
-def _fallback_path() -> Path:
-    return _native.credentials_file()
+def store_dir() -> Path:
+    """The store's directory: ``QUILT_AUTH_DIR``, else quilt3's data home."""
+    return _native.store_dir()
 
 
 _FILE_FALLBACK_WARNED = False
@@ -73,35 +86,18 @@ def _warn_file_fallback() -> None:
     global _FILE_FALLBACK_WARNED
     if not _FILE_FALLBACK_WARNED:
         print(
-            "WARNING: No system keyring backend found. "
-            "Credentials will be stored in plain JSON at "
-            f"{_fallback_path()} (mode 0600). "
-            "Install a keyring backend (e.g. 'secretservice' on Linux) "
-            "to suppress this warning.",
+            "WARNING: No system keyring backend found. API keys will be stored "
+            f"in plain JSON at {store_dir() / 'api-keys.json'} (mode 0600). "
+            "Install a keyring backend (e.g. 'secretservice' on Linux) to "
+            "suppress this warning.",
             file=sys.stderr,
         )
         _FILE_FALLBACK_WARNED = True
 
 
-# keyring has no enumerate-all API. credentials_index.json tracks which
-# DNS names we've stored; Rust writes it on store() and prunes it on delete().
-
-
-def _index_path() -> Path:
-    return _native.credentials_index_file()
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
-
 def get(dns: str) -> CredentialEntry | None:
-    """Return stored credentials for *dns*, or None if not found."""
-    return cast(
-        CredentialEntry | None,
-        _native.get_credential(dns, _keyring_available(), _fallback_path()),
-    )
+    """The key stored for the catalog *dns*, or None."""
+    return cast(CredentialEntry | None, _native.store_get(dns, keyring_backend()))
 
 
 def store(
@@ -109,51 +105,65 @@ def store(
     api_key: str,
     *,
     name: str | None = None,
-    expires_at: int | None = None,
+    expires_at: str | None = None,
 ) -> None:
-    """Store *api_key* for *dns* with optional metadata.
-
-    Validates the ``qk_`` prefix per spec [05 §3] (matches quilt3's own
-    ``session.py`` prefix check). Raises ``ValueError`` for malformed input
-    so a typo or paste of the wrong string never lands in the keyring.
-    """
-    use_keyring = _keyring_available()
-    if not use_keyring:
+    """Save *api_key* for *dns*, replacing any key it had. Validate it first."""
+    if not api_key.startswith("qk_") or api_key != api_key.strip():
+        raise InvalidInput("An API key starts with 'qk_' and has no whitespace.")
+    keyring = keyring_backend()
+    if keyring is None:
         _warn_file_fallback()
-    _native.store_credential(
-        dns,
-        api_key,
-        name,
-        expires_at,
-        use_keyring,
-        _fallback_path(),
-        _index_path(),
-    )
+    _native.store_save(dns, api_key, name, expires_at, keyring)
 
 
 def delete(dns: str) -> None:
-    """Delete credentials for *dns* (idempotent)."""
-    _native.delete_credential(
-        dns, _keyring_available(), _fallback_path(), _index_path()
-    )
+    """Remove the key stored for *dns*, if any."""
+    _native.store_remove(dns, keyring_backend())
 
 
-def catalog_list() -> list[tuple[str, CredentialEntry]]:
-    """List known DNS entries as ``(dns, entry)``."""
-    return cast(
-        list[tuple[str, CredentialEntry]],
-        _native.list_credentials(_keyring_available(), _fallback_path(), _index_path()),
-    )
+def catalog_list() -> list[tuple[str, CredentialEntry | None]]:
+    """Every catalog with a stored key, as ``(dns, entry)``.
+
+    An entry that cannot be read (say, a keyring entry on a machine with no
+    keyring) is listed with ``None`` so the rest still show.
+    """
+    entries: list[tuple[str, CredentialEntry | None]] = []
+    for dns in _native.store_catalogs():
+        try:
+            entries.append((dns, get(dns)))
+        except CredentialStoreError:
+            entries.append((dns, None))
+    return entries
 
 
 def has_credentials(dns: str) -> bool:
-    """Return True if credentials are stored for *dns*."""
-    return get(dns) is not None
+    """Return True if a key is stored for *dns*.
+
+    A key listed but out of reach (a keyring entry on a machine that has lost
+    its keyring) still counts: it is stored, and reading it is the error.
+    """
+    try:
+        return get(dns) is not None
+    except CredentialStoreError:
+        return dns in _native.store_catalogs()
+
+
+def expiry_epoch(expires_at: object) -> int | None:
+    """Epoch seconds for an ISO-8601 ``expiresAt``, or None."""
+    if not isinstance(expires_at, str) or not expires_at:
+        return None
+    cleaned = expires_at[:-1] + "+00:00" if expires_at.endswith("Z") else expires_at
+    try:
+        when = _dt.datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    return int(when.timestamp())
 
 
 # PEP 562 module __getattr__: expose the spec-named ``set`` / ``list`` as
-# module attributes without rebinding the builtins inside this file (which
-# would break ``isinstance(x, list)`` and ``list[str]`` type annotations).
+# module attributes without rebinding the builtins inside this file.
 _PUBLIC_ALIASES = {"set": store, "list": catalog_list}
 
 

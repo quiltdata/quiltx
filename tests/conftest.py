@@ -2,12 +2,127 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
+
+import pytest
 
 from quiltx.stack import AdminClients, Catalog
 
 _SENTINEL = object()
+
+
+@pytest.fixture(autouse=True)
+def isolated_key_store(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """Every test gets an empty file-only key store and no env key.
+
+    The store is the one Quilt's own clients share, so no test may touch the
+    real one or the OS keyring.
+    """
+    from quiltx.auth import resolve, store
+
+    monkeypatch.setenv("QUILT_AUTH_DIR", str(tmp_path_factory.mktemp("auth")))
+    monkeypatch.setattr(store, "keyring_backend", lambda: None)
+    monkeypatch.setattr(store, "_FILE_FALLBACK_WARNED", True)
+    monkeypatch.setattr(resolve, "_UNBOUND_WARNED", False)
+    for name in ("QUILT_API_KEY", "QUILT_REGISTRY_URL", "QUILTX_NO_PROMPT"):
+        monkeypatch.delenv(name, raising=False)
+
+
+class FakeRegistry:
+    """A catalog and its registry on one loopback HTTP server.
+
+    ``answer`` queues responses for a method and path; the last one queued
+    keeps answering. Until one is queued, ``config.json`` names this server
+    as the registry. ``requests`` records what arrived, headers included.
+    """
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.requests: list[dict[str, Any]] = []
+        self._answers: dict[tuple[str, str], list[tuple[int, dict, bytes]]] = {}
+
+    def answer(
+        self,
+        method: str,
+        path: str,
+        status: int = 200,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self._answers.setdefault((method, path), []).append(
+            (status, headers or {}, raw)
+        )
+
+    def vend_body(self, key_id: str, expiration: str) -> dict[str, str]:
+        return {
+            "AccessKeyId": key_id,
+            "SecretAccessKey": f"secret-{key_id}",
+            "SessionToken": f"token-{key_id}",
+            "Expiration": expiration,
+        }
+
+    def bearers(self, path: str) -> list[str | None]:
+        return [
+            r["headers"].get("Authorization")
+            for r in self.requests
+            if r["path"] == path
+        ]
+
+    def _respond(self, handler: BaseHTTPRequestHandler) -> None:
+        length = int(handler.headers.get("Content-Length") or 0)
+        self.requests.append(
+            {
+                "method": handler.command,
+                "path": handler.path,
+                "headers": dict(handler.headers),
+                "body": handler.rfile.read(length) if length else b"",
+            }
+        )
+        queued = self._answers.get((handler.command, handler.path))
+        headers: dict[str, str]
+        if not queued and handler.path == "/config.json":
+            status, headers = 200, {}
+            raw = json.dumps({"registryUrl": self.url}).encode()
+        elif not queued:
+            status, headers, raw = 404, {}, b"{}"
+        else:
+            status, headers, raw = queued.pop(0) if len(queued) > 1 else queued[0]
+        handler.send_response(status)
+        for name, value in headers.items():
+            handler.send_header(name, value)
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.end_headers()
+        handler.wfile.write(raw)
+
+
+@pytest.fixture
+def fake_registry() -> Iterator[FakeRegistry]:
+    registry: FakeRegistry
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            registry._respond(self)
+
+        def do_POST(self) -> None:
+            registry._respond(self)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    registry = FakeRegistry(f"http://127.0.0.1:{server.server_address[1]}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield registry
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 class _FakeCatalog(Catalog):

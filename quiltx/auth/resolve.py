@@ -1,28 +1,23 @@
-"""API-key resolver for quiltx.
+"""Which API key an operation on a catalog uses.
 
-Returns ``(api_key, source)`` given a catalog and context. This module
-reads flags, env, the store, and the TTY, and runs ``mint_api_key`` for
-the interactive path. After those lookups miss, ``quiltx._core.resolve_credentials``
-decides only between a CLI prompt and the headless error.
+The ladder is quilt-auth's selection, run once per operation:
 
-CLI ladder ([05 §4]):
-  1. --api-key flag
-  2. QUILTX_API_KEY env var
-  3. Keyring entry for catalog.catalog_name
-  4. Interactive browser/SSO auth flow
-  5. Error
+  1. an explicit key: ``--api-key`` (CLI) or ``api_key=`` (API), else
+     ``QUILT_API_KEY`` when ``QUILT_REGISTRY_URL`` binds it to this catalog's
+     registry;
+  2. the key stored for the catalog;
+  3. CLI only: the interactive login, which mints and stores a key;
+  4. an error.
 
-API ladder (no CLI args, no TTY):
-  1. Constructor kwarg (api_key passed to Catalog.from_dns)
-  2. QUILTX_API_KEY env var
-  3. Keyring entry for catalog.catalog_name
-  4. Error
+``source`` is one of "flag", "env", "keyring", "auth-flow". Once chosen, a key
+is used alone: its failure never moves the operation to another.
 
-``source`` is one of: "flag", "env", "keyring", "auth-flow".
+``QUILT_API_KEY`` applies only when the catalog's discovered registry has the
+origin of ``QUILT_REGISTRY_URL``. An unbound key is ignored with one warning
+that never shows it. A catalog given on the command line is never a binding.
 
-When ``skip_keyring=True`` is passed, step 3 is skipped — used by the retry
-envelope in @catalog_command after an auth failure to force re-prompt
-([06 §5 step 3]).
+``skip_keyring=True`` skips the store: the retry envelope in
+``@catalog_command`` sets it after an auth failure to force the login.
 """
 
 from __future__ import annotations
@@ -33,11 +28,15 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from quiltx.auth import _native
 from quiltx.auth import store as credentials
+from quiltx.auth.errors import InvalidRegistryEndpoint
 
 if TYPE_CHECKING:
     from quiltx.stack import Catalog
 
 CredentialSource = Literal["flag", "env", "keyring", "auth-flow"]
+
+API_KEY_ENV = "QUILT_API_KEY"
+REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
 
 
 class ResolvedCredentials(NamedTuple):
@@ -49,6 +48,48 @@ class CredentialError(Exception):
     """Raised when credentials cannot be resolved."""
 
 
+_UNBOUND_WARNED = False
+
+
+def _warn_unbound(why: str) -> None:
+    _warn_once(f"WARNING: ignoring {API_KEY_ENV}: {why}")
+
+
+def _warn_once(message: str) -> None:
+    global _UNBOUND_WARNED
+    if not _UNBOUND_WARNED:
+        print(message, file=sys.stderr)
+        _UNBOUND_WARNED = True
+
+
+def env_api_key(catalog: "Catalog") -> str | None:
+    """``QUILT_API_KEY`` when ``QUILT_REGISTRY_URL`` binds it to *catalog*."""
+    key = os.environ.get(API_KEY_ENV)
+    if not key:
+        if os.environ.get("QUILTX_API_KEY"):
+            _warn_once(
+                "WARNING: ignoring QUILTX_API_KEY: set "
+                f"{API_KEY_ENV} with {REGISTRY_URL_ENV} instead."
+            )
+        return None
+    binding = os.environ.get(REGISTRY_URL_ENV, "").strip()
+    if not binding:
+        _warn_unbound(f"{REGISTRY_URL_ENV} is not set to the registry it is for.")
+        return None
+    try:
+        bound = _native.registry_origin(binding, insecure=catalog.insecure)
+    except InvalidRegistryEndpoint as exc:
+        raise CredentialError(f"{REGISTRY_URL_ENV} is not usable: {exc}") from exc
+    actual = _native.registry_origin(catalog.registry_url, insecure=catalog.insecure)
+    if bound != actual:
+        _warn_unbound(
+            f"{REGISTRY_URL_ENV} binds it to {bound}, and the registry of "
+            f"{catalog.catalog_name} is {actual}."
+        )
+        return None
+    return key
+
+
 def _no_prompt_active(args: object | None) -> bool:
     """Return True if interactive prompting should be suppressed."""
     if os.environ.get("QUILTX_NO_PROMPT"):
@@ -58,21 +99,22 @@ def _no_prompt_active(args: object | None) -> bool:
     return False
 
 
-def _stored_api_key(dns: str, *, skip_keyring: bool) -> str | None:
-    """Read the store only when a flag and env key have already missed.
-
-    A missing entry, or a stored ``api_key`` of ``None``, is a miss
-    (``null`` falls through). An empty string is still a hit, as before.
-    """
-    if skip_keyring:
+def _select(
+    catalog: "Catalog", explicit: str | None, *, skip_keyring: bool
+) -> ResolvedCredentials | None:
+    """The explicit key, flag or env, else the stored one, else None."""
+    source: CredentialSource = "flag"
+    if not explicit:
+        explicit = env_api_key(catalog)
+        source = "env"
+    keyring = None if skip_keyring else credentials.keyring_backend()
+    selected = _native.select_key(catalog.catalog_name, explicit, skip_keyring, keyring)
+    if selected is None:
         return None
-    stored = credentials.get(dns)
-    if stored is None:
-        return None
-    key = stored["api_key"]
-    if key is None:
-        return None
-    return key
+    kind, entry = selected
+    return ResolvedCredentials(
+        entry["api_key"], source if kind == "explicit" else "keyring"
+    )
 
 
 def resolve_cli(
@@ -81,52 +123,24 @@ def resolve_cli(
     *,
     skip_keyring: bool = False,
 ) -> ResolvedCredentials:
-    """Resolve API key for a CLI invocation.
+    """Resolve the API key for a CLI invocation.
 
     ``args`` is the parsed argparse.Namespace (may be None).
-    ``skip_keyring`` is set by the retry envelope after an auth failure.
     """
+    found = _select(catalog, getattr(args, "api_key", None), skip_keyring=skip_keyring)
+    if found is not None:
+        return found
+
     dns = catalog.catalog_name
-
-    # 1. Flag — truthy check, so "" falls through. Do not touch the store
-    # or stdin; a closed or missing stdin must not block a flag hit, and
-    # a store error must not fire when a flag (or env key) is present.
-    api_key_flag = getattr(args, "api_key", None)
-    if api_key_flag:
-        return ResolvedCredentials(api_key_flag, "flag")
-
-    # 2. Env var
-    env_key = os.environ.get("QUILTX_API_KEY")
-    if env_key:
-        return ResolvedCredentials(env_key, "env")
-
-    # 3. Keyring (skipped on retry after auth failure)
-    stored_key = _stored_api_key(dns, skip_keyring=skip_keyring)
-    if stored_key is not None:
-        return ResolvedCredentials(stored_key, "keyring")
-
-    # 4. Interactive auth flow — only after flag, env, and store missed.
-    allow_interactive = not _no_prompt_active(args) and sys.stdin.isatty()
-    result = _native.resolve_credentials(
-        dns,
-        None,
-        None,
-        None,
-        skip_keyring,
-        allow_interactive,
-        "cli",
-    )
-    if result["status"] == "found":
-        # Dead branch kept for now: the wrappers already returned any
-        # flag, env, or store hit, so Rust only decides need_interactive
-        # versus the headless error.
-        return ResolvedCredentials(result["api_key"], result["source"])
-
-    if result["rejected"]:
-        print(
-            f"Stored API key for {dns} was rejected.",
-            file=sys.stderr,
+    if _no_prompt_active(args) or not sys.stdin.isatty():
+        raise CredentialError(
+            f"No API key available for {dns}. Provide --api-key, set "
+            f"{API_KEY_ENV} with {REGISTRY_URL_ENV}, or run "
+            f"`quiltx catalog api-key --catalog {dns}` interactively."
         )
+
+    if skip_keyring:
+        print(f"Stored API key for {dns} was rejected.", file=sys.stderr)
     else:
         print(f"No stored API key for {dns}.", file=sys.stderr)
 
@@ -137,6 +151,7 @@ def resolve_cli(
             catalog.catalog_url,
             dns,
             no_prompt=False,
+            insecure=catalog.insecure,
         )
     except login_tool.LoginError as exc:
         raise CredentialError(str(exc)) from exc
@@ -151,36 +166,13 @@ def resolve_api(
     api_key: str | None = None,
     skip_keyring: bool = False,
 ) -> ResolvedCredentials:
-    """Resolve API key for an API (non-CLI) invocation.
-
-    No prompting — API consumers use kwargs, env vars, or keyring.
-    """
+    """Resolve the API key for an API (non-CLI) invocation. Never prompts."""
+    found = _select(catalog, api_key, skip_keyring=skip_keyring)
+    if found is not None:
+        return found
     dns = catalog.catalog_name
-
-    # 1. Constructor kwarg — same truthy check as before, so a non-string
-    # (bytes, int) still passes through, and "" falls through.
-    if api_key:
-        return ResolvedCredentials(api_key, "flag")
-
-    # 2. Env var
-    env_key = os.environ.get("QUILTX_API_KEY")
-    if env_key:
-        return ResolvedCredentials(env_key, "env")
-
-    # 3. Keyring
-    stored_key = _stored_api_key(dns, skip_keyring=skip_keyring)
-    if stored_key is not None:
-        return ResolvedCredentials(stored_key, "keyring")
-
-    # Dead found path kept for now: flag, env, and store already missed,
-    # so Rust should only raise the headless CredentialError.
-    result = _native.resolve_credentials(
-        dns,
-        None,
-        None,
-        None,
-        skip_keyring,
-        False,
-        "api",
+    raise CredentialError(
+        f"No API key available for {dns}. Pass api_key=... to "
+        f"Catalog.from_dns, set {API_KEY_ENV} with {REGISTRY_URL_ENV}, or run "
+        "a CLI command first to store one."
     )
-    return ResolvedCredentials(result["api_key"], result["source"])

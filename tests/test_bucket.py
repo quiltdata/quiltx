@@ -18,7 +18,7 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from quiltx import bucket as bucket_lib
-from quiltx import quilt3_facade
+from quiltx.auth import errors
 from quiltx.bucket import AddBucketResult, add_bucket
 from quiltx.tools import bucket as bucket_tool
 
@@ -1710,13 +1710,14 @@ def _install_prepare_catalog_fakes(
         bucket_tool.bucket_lib, "build_bucket_preparation_plan", build_plan
     )
 
-    def ensure_auth(*args, **kwargs):
+    def key_context(*args, **kwargs):
         if not allow_auth:
             raise AssertionError("cached stack metadata must not authenticate")
         auth_calls.append("auth")
+        return "the catalog's key context"
 
     catalog = SimpleNamespace(
-        catalog_name="open.quiltdata.com", ensure_auth=ensure_auth
+        catalog_name="open.quiltdata.com", key_context=key_context
     )
 
     def resolve_catalog_context(catalog_arg, **kwargs):
@@ -1768,9 +1769,12 @@ def test_prepare_catalog_falls_back_to_catalog_credentials(monkeypatch, capsys) 
     control_ids, auth_calls, _resolved = _install_prepare_catalog_fakes(
         monkeypatch, plan, payload=None, allow_auth=True
     )
-    monkeypatch.setattr(
-        "quiltx.quilt3_facade.catalog_sts_account_id", lambda: "123456789012"
-    )
+
+    def sts_account_id(context) -> str:
+        assert context == "the catalog's key context"
+        return "123456789012"
+
+    monkeypatch.setattr("quiltx.auth.session.catalog_sts_account_id", sts_account_id)
     applied: list[bucket_lib.BucketPreparationPlan] = []
     monkeypatch.setattr(
         bucket_tool.bucket_lib,
@@ -1794,19 +1798,19 @@ def test_prepare_catalog_falls_back_to_catalog_credentials(monkeypatch, capsys) 
     )
 
 
-def test_prepare_catalog_refuses_ambient_credentials(monkeypatch, capsys) -> None:
+def test_prepare_catalog_fails_when_the_registry_vends_nothing(
+    monkeypatch, capsys
+) -> None:
     """Issue #91: never fall back to the local AWS profile's account ID."""
     plan = _fake_bucket_preparation_plan()
     _control_ids, auth_calls, _resolved = _install_prepare_catalog_fakes(
         monkeypatch, plan, payload=None, allow_auth=True
     )
 
-    def refuse() -> str:
-        raise quilt3_facade.CatalogCredentialsError(
-            "refusing to use credentials from the ambient AWS credential chain"
-        )
+    def refuse(context) -> str:
+        raise errors.ApiKeyRejected("the registry rejected the API key")
 
-    monkeypatch.setattr("quiltx.quilt3_facade.catalog_sts_account_id", refuse)
+    monkeypatch.setattr("quiltx.auth.session.catalog_sts_account_id", refuse)
     monkeypatch.setattr(
         bucket_tool.bucket_lib,
         "apply_bucket_preparation",
@@ -1822,7 +1826,7 @@ def test_prepare_catalog_refuses_ambient_credentials(monkeypatch, capsys) -> Non
     captured = capsys.readouterr()
     assert result == 1
     assert auth_calls == ["auth"]
-    assert "ambient AWS credential chain" in captured.err
+    assert "the registry rejected the API key" in captured.err
     assert "--control-account-id" in captured.err
     assert "Control account" not in captured.err
 

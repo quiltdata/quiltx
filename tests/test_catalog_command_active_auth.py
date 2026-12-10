@@ -14,32 +14,19 @@ from quiltx.stack import Catalog, catalog_command
 # ---------------------------------------------------------------------------
 
 
-def _no_keyring(monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: False)
-
-
-def _tmp_fallback(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        credentials, "_fallback_path", lambda: tmp_path / "credentials.json"
-    )
-    monkeypatch.setattr(
-        credentials, "_index_path", lambda: tmp_path / "credentials_index.json"
-    )
-    monkeypatch.setattr(credentials, "_FILE_FALLBACK_WARNED", False)
-
-
-def _clear_env(monkeypatch):
-    monkeypatch.delenv("QUILTX_API_KEY", raising=False)
-    monkeypatch.delenv("QUILTX_NO_PROMPT", raising=False)
+REGISTRY = "https://registry.test.example.com"
 
 
 def _fake_catalog(auth_required: bool = True) -> Catalog:
-    return Catalog(
+    catalog = Catalog(
         catalog_name="test.example.com",
         catalog_url="https://test.example.com",
         source="flag",
         auth_required=auth_required,
     )
+    # The registry discovery would find, so no request is sent.
+    object.__setattr__(catalog, "_registry_url", REGISTRY)
+    return catalog
 
 
 # ---------------------------------------------------------------------------
@@ -57,10 +44,7 @@ def test_ensure_auth_noop_when_not_required():
 # ---------------------------------------------------------------------------
 
 
-def test_ensure_auth_raises_no_credentials(tmp_path, monkeypatch):
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    _clear_env(monkeypatch)
+def test_ensure_auth_raises_no_credentials():
 
     cat = _fake_catalog(auth_required=True)
     with pytest.raises(ValueError, match="No API key available"):
@@ -72,11 +56,8 @@ def test_ensure_auth_raises_no_credentials(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_ensure_auth_uses_keyring_api_key(tmp_path, monkeypatch):
+def test_ensure_auth_uses_keyring_api_key():
     """ensure_auth() pulls API key from keyring and calls login_with_api_key."""
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    _clear_env(monkeypatch)
 
     credentials.store("test.example.com", "qk_stored")
 
@@ -92,13 +73,13 @@ def test_ensure_auth_uses_keyring_api_key(tmp_path, monkeypatch):
         ),
         patch(
             "quiltx.quilt3_facade.login_with_api_key",
-            lambda key, catalog_url: logged_in.append((key, catalog_url)),
+            lambda key, registry_url: logged_in.append((key, registry_url)),
         ),
     ):
         cat.ensure_auth()
 
-    assert bound == ["https://test.example.com"]
-    assert logged_in == [("qk_stored", "https://test.example.com")]
+    assert bound == [REGISTRY]
+    assert logged_in == [("qk_stored", REGISTRY)]
 
 
 # ---------------------------------------------------------------------------
@@ -106,10 +87,7 @@ def test_ensure_auth_uses_keyring_api_key(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_ensure_auth_skip_keyring_bypasses_stored(tmp_path, monkeypatch):
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    _clear_env(monkeypatch)
+def test_ensure_auth_skip_keyring_bypasses_stored():
 
     credentials.store("test.example.com", "qk_stale")
 

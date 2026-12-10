@@ -1,28 +1,23 @@
-"""Tests for `quiltx catalog login`."""
+"""Tests for `quiltx catalog login` and `quiltx catalog api-key`.
+
+The autouse ``isolated_key_store`` fixture gives each test an empty store.
+"""
 
 from __future__ import annotations
 
 import pytest
 
+from quiltx.auth import errors
 from quiltx.auth import registry as quilt_auth
 from quiltx.auth import store as credentials
 from quiltx.tools.catalog import api_key as api_key_cmd
 from quiltx.tools.catalog import login as login_cmd
 
 
-def _setup_no_keyring(monkeypatch, tmp_path):
-    """Force the file-fallback credentials path into tmp_path."""
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: False)
-    monkeypatch.setattr(credentials, "_fallback_path", lambda: tmp_path / "creds.json")
-    monkeypatch.setattr(credentials, "_index_path", lambda: tmp_path / "index.json")
-    monkeypatch.setattr(credentials, "_warn_file_fallback", lambda: None)
-
-
-def test_login_with_api_key_paste_validates_and_stores(tmp_path, monkeypatch, capsys):
-    _setup_no_keyring(monkeypatch, tmp_path)
+def test_login_with_api_key_paste_validates_and_stores(monkeypatch, capsys):
     validate_calls: list[tuple[str, str]] = []
 
-    def fake_validate(catalog_url, api_key):
+    def fake_validate(catalog_url, api_key, *, insecure):
         validate_calls.append((catalog_url, api_key))
 
     monkeypatch.setattr(quilt_auth, "validate_api_key", fake_validate)
@@ -36,12 +31,11 @@ def test_login_with_api_key_paste_validates_and_stores(tmp_path, monkeypatch, ca
     assert stored is not None and stored["api_key"] == "qk_pasted"
 
 
-def test_login_with_api_key_paste_rejected_by_catalog(tmp_path, monkeypatch, capsys):
+def test_login_with_api_key_paste_rejected_by_catalog(monkeypatch, capsys):
     """Bad paste: catalog rejects the key. Don't store it; error non-zero."""
-    _setup_no_keyring(monkeypatch, tmp_path)
 
-    def fake_validate(catalog_url, api_key):
-        raise quilt_auth.CatalogAuthError("Catalog rejected API key: 401")
+    def fake_validate(catalog_url, api_key, *, insecure):
+        raise errors.ApiKeyRejected("the registry rejected the API key")
 
     monkeypatch.setattr(quilt_auth, "validate_api_key", fake_validate)
 
@@ -51,8 +45,7 @@ def test_login_with_api_key_paste_rejected_by_catalog(tmp_path, monkeypatch, cap
     assert credentials.get("nightly.quilttest.com") is None
 
 
-def test_login_rejects_api_key_without_qk_prefix(tmp_path, monkeypatch, capsys):
-    _setup_no_keyring(monkeypatch, tmp_path)
+def test_login_rejects_api_key_without_qk_prefix(capsys):
     rc = login_cmd.main(
         ["--catalog", "nightly.quilttest.com", "--api-key", "not-a-key"]
     )
@@ -60,13 +53,13 @@ def test_login_rejects_api_key_without_qk_prefix(tmp_path, monkeypatch, capsys):
     assert "qk_" in capsys.readouterr().err
 
 
-def test_login_with_username_password_bootstraps(tmp_path, monkeypatch, capsys):
+def test_login_with_username_password_bootstraps(monkeypatch, capsys):
     """Headless U/P -> qk_ via stubbed bootstrap chain."""
-    _setup_no_keyring(monkeypatch, tmp_path)
-
     bootstrap_calls: list[dict] = []
 
-    def fake_bootstrap(catalog_url, *, username, password, name, expires_in_days):
+    def fake_bootstrap(
+        catalog_url, *, username, password, name, expires_in_days, insecure
+    ):
         bootstrap_calls.append(
             {
                 "url": catalog_url,
@@ -102,32 +95,48 @@ def test_login_with_username_password_bootstraps(tmp_path, monkeypatch, capsys):
     assert bootstrap_calls[0]["url"] == "https://nightly.quilttest.com"
     assert bootstrap_calls[0]["user"] == "admin"
     assert bootstrap_calls[0]["expires_in_days"] == 365
-    stored = credentials.get("nightly.quilttest.com")
-    assert stored is not None
-    assert stored["api_key"] == "qk_minted"
-    assert stored["name"] == "ci-key"
-    # 2027-05-04T00:00:00Z (sanity-check the ISO-8601 parser ran)
-    assert stored["expires_at"] == 1809388800
+    assert credentials.get("nightly.quilttest.com") == {
+        "api_key": "qk_minted",
+        "name": "ci-key",
+        # The registry's expiresAt, as the shared store keeps it.
+        "expires_at": "2027-05-04T00:00:00Z",
+    }
+    assert "(expires 2027-05-04)" in capsys.readouterr().err
 
 
-def test_login_no_prompt_without_creds_errors(tmp_path, monkeypatch, capsys):
-    _setup_no_keyring(monkeypatch, tmp_path)
+@pytest.mark.parametrize("days", ["0", "-1", "366", "70000"])
+def test_an_expiry_outside_the_range_is_refused_before_sign_in(
+    monkeypatch, capsys, days
+):
+    def no_sign_in(*_args, **_kwargs):
+        raise AssertionError("signed in")
+
+    monkeypatch.setattr(quilt_auth, "bootstrap_api_key", no_sign_in)
+    argv = ["--catalog", "nightly.quilttest.com", "--username", "u"]
+    rc = login_cmd.main(argv + ["--password", "p", "--expires-in-days", days])
+    assert rc == 2
+    assert "between 1 and 365" in capsys.readouterr().err
+
+
+def test_login_no_prompt_without_creds_errors(capsys):
     rc = login_cmd.main(["--catalog", "nightly.quilttest.com", "--no-prompt"])
     assert rc == 2
     err = capsys.readouterr().err
     assert "--username" in err and "interactive TTY" in err
 
 
-def test_login_sso_only_catalog_surfaces_catalog_error(tmp_path, monkeypatch, capsys):
-    """When the catalog rejects U/P (SSO-only), the catalog's body is shown
-    and the command exits non-zero with a hint to use --api-key."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+@pytest.mark.parametrize(
+    "failure",
+    [
+        errors.CredentialsRejected("the registry rejected the credentials"),
+        errors.RegistryFailure('{"error": "SSO is required for this catalog"}'),
+    ],
+)
+def test_login_rejected_password_points_at_the_browser(monkeypatch, capsys, failure):
+    """A refused password (as on an SSO-only catalog) suggests the browser flow."""
 
     def fake_bootstrap(*a, **kw):
-        raise quilt_auth.CatalogAuthError(
-            "Auth request to https://x/api/login failed (401): "
-            '{"error": "SSO is required for this catalog"}'
-        )
+        raise failure
 
     monkeypatch.setattr(quilt_auth, "bootstrap_api_key", fake_bootstrap)
 
@@ -143,18 +152,17 @@ def test_login_sso_only_catalog_surfaces_catalog_error(tmp_path, monkeypatch, ca
     )
     assert rc == 1
     err = capsys.readouterr().err
-    assert "SSO is required" in err
+    assert str(failure) in err
     assert "browser auth flow" in err
     assert credentials.get("nightly.quilttest.com") is None  # not stored
 
 
-def test_login_insecure_localhost_uses_http_url(tmp_path, monkeypatch):
-    """--insecure on localhost flips the catalog URL to http://localhost."""
-    _setup_no_keyring(monkeypatch, tmp_path)
-    captured_url: list[str] = []
+def test_login_insecure_loopback_uses_http_url(monkeypatch):
+    """--insecure on a literal loopback address uses http."""
+    captured: list[tuple[str, bool]] = []
 
     def fake_bootstrap(catalog_url, **kw):
-        captured_url.append(catalog_url)
+        captured.append((catalog_url, kw["insecure"]))
         return {"secret": "qk_local", "name": kw["name"], "expires_at": None}
 
     monkeypatch.setattr(quilt_auth, "bootstrap_api_key", fake_bootstrap)
@@ -162,7 +170,7 @@ def test_login_insecure_localhost_uses_http_url(tmp_path, monkeypatch):
     rc = login_cmd.main(
         [
             "--catalog",
-            "localhost",
+            "127.0.0.1:3000",
             "--insecure",
             "--username",
             "admin",
@@ -171,67 +179,78 @@ def test_login_insecure_localhost_uses_http_url(tmp_path, monkeypatch):
         ]
     )
     assert rc == 0
-    assert captured_url == ["http://localhost"]
+    assert captured == [("http://127.0.0.1:3000", True)]
+    assert credentials.get("127.0.0.1:3000")["api_key"] == "qk_local"
 
 
-def test_login_browser_flow_default_on_tty(tmp_path, monkeypatch, capsys):
-    """No --username, no --api-key, on a TTY: open browser and accept paste."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+@pytest.mark.parametrize("catalog", ["example.com", "localhost", "http://localhost"])
+def test_login_insecure_refused_off_loopback(monkeypatch, capsys, catalog):
+    monkeypatch.setattr(
+        quilt_auth,
+        "bootstrap_api_key",
+        lambda *_a, **_kw: pytest.fail("an insecure catalog was contacted"),
+    )
+    rc = login_cmd.main(
+        [
+            "--catalog",
+            catalog,
+            "--insecure",
+            "--username",
+            "admin",
+            "--password",
+            "x",
+        ]
+    )
+    assert rc == 2
+    assert "127.0.0.1" in capsys.readouterr().err
 
+
+def _browser(monkeypatch, module, code: str = "code_pasted") -> list[str]:
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     opened: list[str] = []
-    monkeypatch.setattr(
-        login_cmd.quilt_auth,
-        "open_browser",
-        lambda url: opened.append(url) or True,
-    )
-    monkeypatch.setattr(
-        login_cmd.quilt_auth,
-        "browser_login_url",
-        lambda _catalog_url: "https://nightly.quilttest.com/login",
-    )
-    monkeypatch.setattr("builtins.input", lambda *_a, **_kw: "rt_pasted")
 
+    def open_browser(url: str) -> bool:
+        opened.append(url)
+        return True
+
+    monkeypatch.setattr(module.quilt_auth, "open_browser", open_browser)
+    monkeypatch.setattr(
+        module.quilt_auth,
+        "browser_login_url",
+        lambda _catalog_url, *, insecure: "https://nightly.quilttest.com/login",
+    )
+    monkeypatch.setattr("builtins.input", lambda *_a, **_kw: code)
+    return opened
+
+
+def test_login_browser_flow_default_on_tty(monkeypatch, capsys):
+    """No --username, no --api-key, on a TTY: open browser and accept paste."""
+    opened = _browser(monkeypatch, login_cmd)
     bootstrap_calls: list[dict] = []
 
-    def fake_bootstrap(catalog_url, *, refresh_token, name, expires_in_days):
-        bootstrap_calls.append(
-            {
-                "url": catalog_url,
-                "refresh_token": refresh_token,
-                "name": name,
-                "expires_in_days": expires_in_days,
-            }
-        )
+    def fake_bootstrap(catalog_url, *, code, name, expires_in_days, insecure):
+        bootstrap_calls.append({"url": catalog_url, "code": code})
         return {
             "secret": "qk_browser",
             "name": name,
             "expires_at": "2027-05-04T00:00:00Z",
         }
 
-    monkeypatch.setattr(
-        quilt_auth, "bootstrap_api_key_from_refresh_token", fake_bootstrap
-    )
+    monkeypatch.setattr(quilt_auth, "bootstrap_api_key_from_code", fake_bootstrap)
 
     rc = login_cmd.main(["--catalog", "nightly.quilttest.com"])
     assert rc == 0
     assert opened == ["https://nightly.quilttest.com/login"]
-    assert bootstrap_calls[0]["refresh_token"] == "rt_pasted"
+    assert bootstrap_calls == [
+        {"url": "https://nightly.quilttest.com", "code": "code_pasted"}
+    ]
     stored = credentials.get("nightly.quilttest.com")
     assert stored is not None
     assert stored["api_key"] == "qk_browser"
 
 
-def test_api_key_command_prints_stored_secret_without_auth_flow(
-    tmp_path, monkeypatch, capsys
-):
-    _setup_no_keyring(monkeypatch, tmp_path)
-    credentials.store(
-        "nightly.quilttest.com",
-        "qk_stored",
-        name="stored",
-        expires_at=None,
-    )
+def test_api_key_command_prints_stored_secret_without_auth_flow(monkeypatch, capsys):
+    credentials.store("nightly.quilttest.com", "qk_stored", name="stored")
 
     opened: list[str] = []
     monkeypatch.setattr(
@@ -247,100 +266,42 @@ def test_api_key_command_prints_stored_secret_without_auth_flow(
     assert opened == []
 
 
-def test_api_key_command_mints_stores_and_prints_new_secret(
-    tmp_path, monkeypatch, capsys
-):
-    _setup_no_keyring(monkeypatch, tmp_path)
+@pytest.mark.parametrize("new", [True, False])
+def test_api_key_command_mints_stores_and_prints(monkeypatch, capsys, new):
+    if new:
+        credentials.store("nightly.quilttest.com", "qk_old")
+    _browser(monkeypatch, api_key_cmd.login_cmd)
 
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr(
-        api_key_cmd.login_cmd.quilt_auth,
-        "open_browser",
-        lambda _url: True,
-    )
-    monkeypatch.setattr(
-        api_key_cmd.login_cmd.quilt_auth,
-        "browser_login_url",
-        lambda _catalog_url: "https://nightly.quilttest.com/login",
-    )
-    monkeypatch.setattr("builtins.input", lambda *_a, **_kw: "rt_pasted")
-
-    def fake_bootstrap(catalog_url, *, refresh_token, name, expires_in_days):
+    def fake_bootstrap(catalog_url, *, code, name, expires_in_days, insecure):
         assert catalog_url == "https://nightly.quilttest.com"
-        assert refresh_token == "rt_pasted"
+        assert code == "code_pasted"
         return {
             "secret": "qk_printed",
             "name": name,
             "expires_at": "2027-05-04T00:00:00Z",
         }
 
-    monkeypatch.setattr(
-        quilt_auth, "bootstrap_api_key_from_refresh_token", fake_bootstrap
-    )
+    monkeypatch.setattr(quilt_auth, "bootstrap_api_key_from_code", fake_bootstrap)
 
-    rc = api_key_cmd.main(["--catalog", "nightly.quilttest.com", "--new"])
+    argv = ["--catalog", "nightly.quilttest.com"] + (["--new"] if new else [])
+    rc = api_key_cmd.main(argv)
 
     assert rc == 0
-    out = capsys.readouterr().out
-    assert "qk_printed" in out
+    assert "qk_printed" in capsys.readouterr().out
     stored = credentials.get("nightly.quilttest.com")
     assert stored is not None
     assert stored["api_key"] == "qk_printed"
 
 
-def test_api_key_command_mints_when_no_stored_secret(tmp_path, monkeypatch, capsys):
-    _setup_no_keyring(monkeypatch, tmp_path)
-
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr(
-        api_key_cmd.login_cmd.quilt_auth,
-        "open_browser",
-        lambda _url: True,
-    )
-    monkeypatch.setattr(
-        api_key_cmd.login_cmd.quilt_auth,
-        "browser_login_url",
-        lambda _catalog_url: "https://nightly.quilttest.com/login",
-    )
-    monkeypatch.setattr("builtins.input", lambda *_a, **_kw: "rt_pasted")
-
-    def fake_bootstrap(catalog_url, *, refresh_token, name, expires_in_days):
-        assert catalog_url == "https://nightly.quilttest.com"
-        assert refresh_token == "rt_pasted"
-        return {
-            "secret": "qk_first",
-            "name": name,
-            "expires_at": "2027-05-04T00:00:00Z",
-        }
-
-    monkeypatch.setattr(
-        quilt_auth, "bootstrap_api_key_from_refresh_token", fake_bootstrap
-    )
-
-    rc = api_key_cmd.main(["--catalog", "nightly.quilttest.com"])
-
-    assert rc == 0
-    assert "qk_first" in capsys.readouterr().out
-    stored = credentials.get("nightly.quilttest.com")
-    assert stored is not None
-    assert stored["api_key"] == "qk_first"
-
-
-def test_api_key_command_no_prompt_errors_without_stored_secret(
-    tmp_path, monkeypatch, capsys
-):
-    _setup_no_keyring(monkeypatch, tmp_path)
-
+def test_api_key_command_no_prompt_errors_without_stored_secret(capsys):
     rc = api_key_cmd.main(["--catalog", "nightly.quilttest.com", "--no-prompt"])
 
     assert rc == 1
     assert "no stored API key" in capsys.readouterr().err
 
 
-def test_login_no_browser_falls_back_to_username_prompt(tmp_path, monkeypatch, capsys):
+def test_login_no_browser_falls_back_to_username_prompt(monkeypatch, capsys):
     """--no-browser on a TTY without --username: prompt for U/P instead."""
-    _setup_no_keyring(monkeypatch, tmp_path)
-
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     inputs = iter(["admin"])
     monkeypatch.setattr("builtins.input", lambda *_a, **_kw: next(inputs))
@@ -348,7 +309,7 @@ def test_login_no_browser_falls_back_to_username_prompt(tmp_path, monkeypatch, c
 
     captured: list[dict] = []
 
-    def fake_bootstrap(catalog_url, *, username, password, name, expires_in_days):
+    def fake_bootstrap(catalog_url, *, username, password, name, expires_in_days, **_):
         captured.append({"user": username, "password": password})
         return {"secret": "qk_up", "name": name, "expires_at": None}
 
@@ -359,28 +320,11 @@ def test_login_no_browser_falls_back_to_username_prompt(tmp_path, monkeypatch, c
     assert captured == [{"user": "admin", "password": "hunter2"}]
 
 
-def test_login_insecure_rejected_for_non_localhost(tmp_path, monkeypatch, capsys):
-    _setup_no_keyring(monkeypatch, tmp_path)
-    rc = login_cmd.main(
-        [
-            "--catalog",
-            "example.com",
-            "--insecure",
-            "--username",
-            "admin",
-            "--password",
-            "x",
-        ]
-    )
-    assert rc == 2
-    assert "localhost" in capsys.readouterr().err
-
-
 def test_login_uses_env_password_without_storing(monkeypatch, capsys):
     """CI can mint a key without exposing argv or touching credential storage."""
     bootstrap_calls: list[dict] = []
 
-    def fake_bootstrap(catalog_url, *, username, password, name, expires_in_days):
+    def fake_bootstrap(catalog_url, *, username, password, name, expires_in_days, **_):
         bootstrap_calls.append({"username": username, "password": password})
         return {
             "secret": "qk_ephemeral",
@@ -420,7 +364,7 @@ def test_login_password_stdin_overrides_environment(monkeypatch, capsys):
 
     received_passwords: list[str] = []
 
-    def fake_bootstrap(catalog_url, *, username, password, name, expires_in_days):
+    def fake_bootstrap(catalog_url, *, username, password, name, expires_in_days, **_):
         received_passwords.append(password)
         return {"secret": "qk_stdin", "name": name, "expires_at": None}
 
@@ -483,7 +427,7 @@ def test_login_api_key_no_store_validates_without_persisting(monkeypatch, capsys
     monkeypatch.setattr(
         quilt_auth,
         "validate_api_key",
-        lambda url, key: validated.append((url, key)),
+        lambda url, key, *, insecure: validated.append((url, key)),
     )
     monkeypatch.setattr(
         credentials,

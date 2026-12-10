@@ -590,7 +590,8 @@ def _control_account_id_from_catalog(catalog_arg: str) -> str:
     tracks ``AWS_PROFILE`` would silently produce a bucket policy granting an
     unrelated account (issue #91).
     """
-    from quiltx import quilt3_facade
+    from quiltx.auth import session
+    from quiltx.auth.errors import CatalogAuthError
 
     catalog = stack_lib.resolve_catalog_context(catalog_arg)
     payload = stack_lib.load_stack_payload(catalog.catalog_name)
@@ -602,10 +603,10 @@ def _control_account_id_from_catalog(catalog_arg: str) -> str:
             file=sys.stderr,
         )
         return account_id
-    catalog.ensure_auth()
+    context = catalog.key_context()
     try:
-        account_id = quilt3_facade.catalog_sts_account_id()
-    except quilt3_facade.CatalogCredentialsError as exc:
+        account_id = session.catalog_sts_account_id(context)
+    except CatalogAuthError as exc:
         raise RuntimeError(
             f"{exc}. Pass --control-account-id or --principal explicitly, or "
             f"refresh the stack cache with: quiltx catalog stack "
