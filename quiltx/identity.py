@@ -6,6 +6,7 @@ import ipaddress
 from urllib.parse import urlsplit
 
 from quiltx.auth import _native
+from quiltx.auth.errors import CatalogAuthError
 
 
 def is_loopback(dns: str) -> bool:
@@ -44,6 +45,9 @@ def normalize_dns(value: str, *, insecure: bool = False) -> str:
         raise ValueError(
             "catalog DNS name is not valid text (it contains bytes that are not UTF-8)"
         ) from exc
+    except CatalogAuthError as exc:
+        # Callers catch ValueError; only InvalidInput is one already.
+        raise ValueError(str(exc)) from exc
     if insecure and not is_loopback(identity):
         raise ValueError(
             "--insecure is only for a literal loopback address such as "

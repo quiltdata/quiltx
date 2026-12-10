@@ -244,6 +244,16 @@ def test_a_malformed_binding_is_an_input_error(monkeypatch, binding):
         auth.resolve_api(catalog())
 
 
+def test_a_failed_discovery_is_a_credential_error(monkeypatch):
+    def no_registry(*_args, **_kwargs):
+        raise errors.RegistryUnreachable("could not reach config.json")
+
+    monkeypatch.setattr("quiltx.auth.registry.resolve_registry_url", no_registry)
+    bind_env(monkeypatch)
+    with pytest.raises(auth.CredentialError, match="could not reach config.json"):
+        auth.resolve_api(catalog(registry=None))
+
+
 def test_a_blank_binding_counts_as_unset(monkeypatch, capsys):
     bind_env(monkeypatch, registry="   ")
     with pytest.raises(auth.CredentialError, match="No API key available"):

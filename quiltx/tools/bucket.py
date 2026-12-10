@@ -603,9 +603,8 @@ def _control_account_id_from_catalog(catalog_arg: str) -> str:
             file=sys.stderr,
         )
         return account_id
-    context = catalog.key_context()
     try:
-        account_id = session.catalog_sts_account_id(context)
+        account_id = session.catalog_sts_account_id(catalog.key_context())
     except CatalogAuthError as exc:
         raise RuntimeError(
             f"{exc}. Pass --control-account-id or --principal explicitly, or "

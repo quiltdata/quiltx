@@ -104,6 +104,19 @@ def test_login_with_username_password_bootstraps(monkeypatch, capsys):
     assert "(expires 2027-05-04)" in capsys.readouterr().err
 
 
+def test_a_minted_key_the_store_refuses_is_reported(monkeypatch, capsys):
+    monkeypatch.setattr(
+        quilt_auth,
+        "bootstrap_api_key",
+        lambda *_a, **_k: {"secret": "qk_bad\n", "name": "n", "expires_at": None},
+    )
+    argv = ["--catalog", "nightly.quilttest.com", "--username", "u"]
+    rc = login_cmd.main(argv + ["--password", "p", "--key-name", "laptop"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Minted API key 'laptop'" in err and "could not store it" in err
+
+
 @pytest.mark.parametrize("days", ["0", "-1", "366", "70000"])
 def test_an_expiry_outside_the_range_is_refused_before_sign_in(
     monkeypatch, capsys, days

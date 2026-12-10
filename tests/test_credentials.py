@@ -104,7 +104,9 @@ def test_file_round_trip_with_metadata():
     }
 
 
-@pytest.mark.parametrize("bad", ["not-a-key", " ", "", " qk_abc", "qk_abc\n"])
+@pytest.mark.parametrize(
+    "bad", ["not-a-key", " ", "", " qk_abc", "qk_abc\n", "qk_ab cd"]
+)
 def test_only_a_qk_key_is_saved(bad):
     with pytest.raises(errors.InvalidInput, match="qk_"):
         credentials.store(DNS, bad)

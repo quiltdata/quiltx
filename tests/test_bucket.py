@@ -1831,6 +1831,30 @@ def test_prepare_catalog_fails_when_the_registry_vends_nothing(
     assert "Control account" not in captured.err
 
 
+def test_prepare_catalog_hints_when_discovery_fails(monkeypatch, capsys) -> None:
+    plan = _fake_bucket_preparation_plan()
+    _install_prepare_catalog_fakes(monkeypatch, plan, payload=None, allow_auth=True)
+
+    def no_registry(*args, **kwargs):
+        raise errors.InvalidRegistryEndpoint("config.json names no registry")
+
+    catalog = SimpleNamespace(
+        catalog_name="open.quiltdata.com", key_context=no_registry
+    )
+    monkeypatch.setattr(
+        bucket_tool.stack_lib, "resolve_catalog_context", lambda *a, **k: catalog
+    )
+
+    result = bucket_tool.main(
+        ["prepare", "bucket", "--catalog", "open.quiltdata.com", "--json", "--yes"]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "config.json names no registry" in captured.err
+    assert "--control-account-id" in captured.err
+
+
 class FakeQuiltBucket:
     def __init__(self, uri: str) -> None:
         self.uri = uri

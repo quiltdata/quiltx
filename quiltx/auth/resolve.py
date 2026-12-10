@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from quiltx.auth import _native
 from quiltx.auth import store as credentials
-from quiltx.auth.errors import InvalidRegistryEndpoint
+from quiltx.auth.errors import CatalogAuthError, InvalidRegistryEndpoint
 
 if TYPE_CHECKING:
     from quiltx.stack import Catalog
@@ -80,7 +80,13 @@ def env_api_key(catalog: "Catalog") -> str | None:
         bound = _native.registry_origin(binding, insecure=catalog.insecure)
     except InvalidRegistryEndpoint as exc:
         raise CredentialError(f"{REGISTRY_URL_ENV} is not usable: {exc}") from exc
-    actual = _native.registry_origin(catalog.registry_url, insecure=catalog.insecure)
+    try:
+        registry_url = catalog.registry_url
+    except CatalogAuthError as exc:
+        raise CredentialError(
+            f"Cannot check {API_KEY_ENV} against {catalog.catalog_name}: {exc}"
+        ) from exc
+    actual = _native.registry_origin(registry_url, insecure=catalog.insecure)
     if bound != actual:
         _warn_unbound(
             f"{REGISTRY_URL_ENV} binds it to {bound}, and the registry of "

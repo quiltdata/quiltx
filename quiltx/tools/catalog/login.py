@@ -30,7 +30,7 @@ from dataclasses import dataclass
 
 from quiltx.auth import registry as quilt_auth
 from quiltx.auth import store as credentials
-from quiltx.auth.errors import CredentialStoreError, CredentialsRejected
+from quiltx.auth.errors import CredentialStoreError, CredentialsRejected, InvalidInput
 from quiltx.cli_common import add_catalog_args
 from quiltx.identity import build_catalog_url, normalize_dns
 
@@ -263,7 +263,7 @@ def mint_api_key(
     if store:
         try:
             credentials.store(dns, secret, name=name, expires_at=raw_expiry)
-        except CredentialStoreError as exc:
+        except (CredentialStoreError, InvalidInput) as exc:
             raise LoginError(
                 f"Minted API key '{name}' for {dns} but could not store it: {exc} "
                 "Revoke it in the catalog, or rerun with --no-store to print one."

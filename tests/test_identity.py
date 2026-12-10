@@ -73,6 +73,17 @@ def test_insecure_accepts_a_bare_loopback_address() -> None:
     assert normalize_dns("127.0.0.1:3000", insecure=True) == "127.0.0.1:3000"
 
 
+def test_every_refusal_is_a_value_error(monkeypatch) -> None:
+    from quiltx.auth import _native, errors
+
+    def refuse(*_args, **_kwargs):
+        raise errors.InvalidRegistryEndpoint("not a catalog endpoint")
+
+    monkeypatch.setattr(_native, "catalog_identity", refuse)
+    with pytest.raises(ValueError, match="not a catalog endpoint"):
+        normalize_dns("example.com")
+
+
 def test_is_loopback() -> None:
     assert is_loopback("127.0.0.1:3000") is True
     assert is_loopback("[::1]") is True

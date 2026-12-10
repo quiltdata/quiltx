@@ -108,7 +108,7 @@ def store(
     expires_at: str | None = None,
 ) -> None:
     """Save *api_key* for *dns*, replacing any key it had. Validate it first."""
-    if not api_key.startswith("qk_") or api_key != api_key.strip():
+    if not api_key.startswith("qk_") or any(c.isspace() for c in api_key):
         raise InvalidInput("An API key starts with 'qk_' and has no whitespace.")
     keyring = keyring_backend()
     if keyring is None:
