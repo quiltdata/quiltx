@@ -40,14 +40,20 @@ def test_the_registry_is_the_one_config_json_names(fake_registry) -> None:
 
 
 @pytest.mark.parametrize(
-    "status, body",
-    [(200, {}), (200, {"registryUrl": ""}), (404, {}), (500, {})],
+    "status, body, error",
+    [
+        (200, {}, errors.InvalidRegistryEndpoint),
+        (200, {"registryUrl": ""}, errors.InvalidRegistryEndpoint),
+        (404, {}, errors.InvalidRegistryEndpoint),
+        # A catalog that is down is a failure to retry, not a bad endpoint.
+        (500, {}, errors.RegistryFailure),
+    ],
 )
 def test_failed_discovery_is_an_error_not_a_fallback(
-    fake_registry, status, body
+    fake_registry, status, body, error
 ) -> None:
     fake_registry.answer("GET", "/config.json", status=status, body=body)
-    with pytest.raises(errors.InvalidRegistryEndpoint):
+    with pytest.raises(error):
         quilt_auth.resolve_registry_url(fake_registry.url, insecure=True)
 
 
