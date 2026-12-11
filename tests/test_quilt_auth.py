@@ -373,3 +373,65 @@ def test_the_account_comes_from_sts_with_vended_credentials(
     assert session.catalog_sts_account_id(_context(fake_registry)) == "123456789012"
     sts = [r for r in fake_registry.requests if r["path"] == "/"][0]
     assert "Credential=ASIASTS/" in sts["headers"]["Authorization"]
+
+
+@pytest.mark.parametrize("status", [200, 500])
+def test_oversized_registry_responses_are_invalid(
+    fake_registry, monkeypatch, status
+) -> None:
+    from quiltx.auth import transport
+
+    monkeypatch.setattr(transport, "MAX_RESPONSE_BYTES", 64)
+    fake_registry.answer("GET", VEND, status=status, body=b"x" * 65 + KEY.encode())
+    with pytest.raises(errors.InvalidRegistryResponse, match="64-byte limit") as caught:
+        _native.vend(_context(fake_registry))
+    assert caught.value.code == "invalid_registry_response"
+    assert KEY not in str(caught.value)
+    assert len(fake_registry.requests) == 1
+
+
+@pytest.mark.parametrize("status", [200, 500])
+def test_response_at_size_limit_is_preserved(
+    fake_registry, monkeypatch, status
+) -> None:
+    from quiltx.auth import transport
+
+    monkeypatch.setattr(transport, "MAX_RESPONSE_BYTES", 64)
+    body = b"x" * 64
+    fake_registry.answer("GET", "/size-limit", status=status, body=body)
+    answer = transport.execute("GET", f"{fake_registry.url}/size-limit", [], None)
+    assert isinstance(answer, tuple)
+    assert answer[0] == status
+    assert answer[3] == body
+
+
+def test_response_read_is_bounded_and_closed(monkeypatch) -> None:
+    import io
+
+    from quiltx.auth import transport
+
+    sizes = []
+
+    class Response(io.BytesIO):
+        status = 200
+        headers: dict[str, str] = {}
+
+        def geturl(self):
+            return "https://registry.example.com"
+
+        def read(self, size=-1):
+            sizes.append(size)
+            assert size == transport.MAX_RESPONSE_BYTES + 1
+            return super().read(size)
+
+    response = Response(b"x" * (transport.MAX_RESPONSE_BYTES + 1))
+
+    class Opener:
+        def open(self, request, timeout=None):
+            return response
+
+    monkeypatch.setattr(transport, "_opener", Opener)
+    with pytest.raises(errors.InvalidRegistryResponse):
+        transport.execute("GET", response.geturl(), [], None)
+    assert sizes == [transport.MAX_RESPONSE_BYTES + 1]
+    assert response.closed

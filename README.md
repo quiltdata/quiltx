@@ -28,7 +28,7 @@ accepted as `--catalog` arguments and normalized to the bare DNS.
 
 Keys go in the OS keyring (service `quiltx`), or, where there is no keyring, an
 owner-only `credentials.json` in quiltx's data directory. `QUILT_AUTH_DIR` moves
-the store.
+the store and must be an absolute path.
 
 For CI, use `--no-store` to avoid keyring and plaintext-file persistence. The
 command prints only the minted key to stdout, so it can be captured for reuse:

@@ -18,6 +18,7 @@ import platformdirs
 import pytest
 
 from quiltx.auth import _native
+from quiltx.auth.errors import CredentialStoreError
 
 POSIX = sys.platform != "win32"
 
@@ -67,6 +68,15 @@ def test_quilt_auth_dir_moves_the_store(
     monkeypatch.setenv("QUILT_AUTH_DIR", str(tmp_path))
     assert _native.store_dir() == tmp_path
     assert core_data_home() == quiltx_data_home()
+
+
+@pytest.mark.parametrize("value", ["relative/dir", ".", "..", "   "])
+def test_relative_auth_dir_is_rejected(monkeypatch, value) -> None:
+    monkeypatch.setenv("QUILT_AUTH_DIR", value)
+    with pytest.raises(
+        CredentialStoreError, match="QUILT_AUTH_DIR must be an absolute path"
+    ):
+        _native.store_dir()
 
 
 XDG = [
