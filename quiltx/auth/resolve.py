@@ -113,6 +113,14 @@ def _no_prompt_active(args: object | None) -> bool:
     return False
 
 
+def _stdin_is_tty() -> bool:
+    """False where stdin is None or closed, as in an embedded interpreter."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def _select(
     catalog: "Catalog", explicit: str | None, source: CredentialSource
 ) -> ResolvedCredentials | None:
@@ -236,8 +244,7 @@ def resolve_cli(
         explicit,
         skip_keyring=skip_keyring,
         acquire=acquire,
-        # An explicit key needs no stdin, which may be closed.
-        login=not explicit and not _no_prompt_active(args) and sys.stdin.isatty(),
+        login=not _no_prompt_active(args) and _stdin_is_tty(),
         no_key=(
             f"No API key available for {dns}. Provide --api-key, set "
             f"{API_KEY_ENV} with {REGISTRY_URL_ENV}, or run "

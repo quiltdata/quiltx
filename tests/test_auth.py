@@ -120,12 +120,14 @@ def test_cli_login_error_propagates(monkeypatch):
 
 
 @pytest.mark.parametrize("stdin", ["closed", None])
-def test_cli_flag_needs_no_stdin(monkeypatch, stdin):
+def test_cli_flag_and_stored_key_need_no_stdin(monkeypatch, stdin):
     if stdin == "closed":
         stdin = io.StringIO()
         stdin.close()
     monkeypatch.setattr("sys.stdin", stdin)
     assert auth.resolve_cli(catalog(), cli_args("qk_flag")) == ("qk_flag", "flag")
+    credentials.store(DNS, "qk_stored")
+    assert auth.resolve_cli(catalog(), cli_args()) == ("qk_stored", "keyring")
 
 
 def test_a_blank_flag_falls_through_and_a_whitespace_one_is_refused():
