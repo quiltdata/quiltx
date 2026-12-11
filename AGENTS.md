@@ -308,7 +308,7 @@ Functions for catalog configuration and credentials. Use `from quiltx.config imp
 
 All catalog authentication lives in the `quiltx/auth/` subpackage: `resolve`
 (the API-key resolver; its public names are re-exported from `quiltx.auth`),
-`store` (the key store shared with Quilt's own clients, and its keyring
+`store` (quilt-auth's key store, at QuiltX's own locations, and its keyring
 backend), `registry` (discovery, sign-in, minting and validation against a
 catalog's registry), `session` (a botocore session whose credentials are vended
 from an explicit API key), `errors` (one exception per failure state),
@@ -327,7 +327,7 @@ imports it, and `quiltx.identity` and `quiltx.auth.store` go through that, so ev
 command needs it and a missing extension fails at import with a message saying how to build it.
 
 The authentication protocol, the key store and the selection ladder are the
-`quilt-auth` crate, which Quilt's own clients share. The crate builds requests and parses answers and never sends
+`quilt-auth` crate, and the crate builds requests and parses answers and never sends
 anything itself, so this crate only binds it to Python (`rust/src/`):
 
 - `protocol.rs`: catalog identity, registry discovery, sign-in, minting,
@@ -342,9 +342,10 @@ anything itself, so this crate only binds it to Python (`rust/src/`):
 - `python.rs`: the extension module, with `core_version()` and `ping()`.
 
 Change protocol, store or ladder behavior in `quilt-auth`, not here. Auto
-mode's fall-through, which skips a source that fails before the first
-credential, is `quiltx/auth/resolve.py`.
-`tests/test_core_parity.py` compares the store's directory with `platformdirs`
+mode's order and fall-through are the constants at the top of
+`quiltx/auth/resolve.py`, provisional pending quilt-specs#364; the README says
+what they are.
+`tests/test_store_paths.py` compares the store's directory with `platformdirs`
 on the machine running the test. After editing Rust, rebuild the extension into
 the venv with `uv sync --reinstall-package quiltx`. `./poe test` and
 `cargo test --locked` (in `rust/`) cover it.

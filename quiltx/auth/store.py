@@ -5,8 +5,8 @@ catalog identity, in the OS keyring under the service ``quiltx``, with
 ``credentials_index.json`` listing those, or in the owner-only fallback file
 ``credentials.json``. Both live where QuiltX has always kept them,
 ``platformdirs.user_data_path("quiltx")``, or in ``QUILT_AUTH_DIR`` when that
-is set. Keys saved by earlier releases are read as they are. An entry is ``{"api_key", "name", "expires_at"}``, the
-expiry being the registry's ISO-8601 ``expiresAt``.
+is set. An entry is ``{"api_key", "name", "expires_at"}``, the expiry being the
+registry's ISO-8601 ``expiresAt``.
 
 This module supplies the keyring backend (the ``keyring`` package) and
 nothing else. A key is written only by an explicit save.

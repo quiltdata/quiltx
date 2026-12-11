@@ -19,15 +19,14 @@ _SENTINEL = object()
 def isolated_key_store(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
     """Every test gets an empty file-only key store and no env key.
 
-    The store is the one Quilt's own clients share, so no test may touch the
-    real one or the OS keyring.
+    No test may touch the real store or the OS keyring.
     """
     from quiltx.auth import resolve, store
 
     monkeypatch.setenv("QUILT_AUTH_DIR", str(tmp_path_factory.mktemp("auth")))
     monkeypatch.setattr(store, "keyring_backend", lambda: None)
     monkeypatch.setattr(store, "_FILE_FALLBACK_WARNED", True)
-    monkeypatch.setattr(resolve, "_UNBOUND_WARNED", False)
+    monkeypatch.setattr(resolve, "_WARNED", set())
     for name in ("QUILT_API_KEY", "QUILT_REGISTRY_URL", "QUILTX_NO_PROMPT"):
         monkeypatch.delenv(name, raising=False)
 

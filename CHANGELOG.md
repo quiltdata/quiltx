@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - quiltx now keeps its API keys where it always has (OS keyring service `quiltx`, or `credentials.json` in its data directory) and signs in to the registry through the `quilt-auth` crate, so keys saved by earlier releases keep working. `--insecure` is only for a literal loopback address such as `127.0.0.1`, and `localhost` is refused ([#165](https://github.com/quiltdata/quiltx/pull/165))
-- `QUILT_API_KEY` applies only when `QUILT_REGISTRY_URL` names its registry, and `QUILTX_API_KEY` is no longer read. Without `--api-key` or `api_key=`, which fail on their own, a rejected or unreadable source is skipped with a warning for the next: `QUILT_API_KEY`, the stored key, then the interactive login ([#165](https://github.com/quiltdata/quiltx/pull/165))
+- `QUILT_API_KEY` applies only when `QUILT_REGISTRY_URL` names its registry, and `QUILTX_API_KEY` is no longer read. Without `--api-key` or `api_key=`, which fail on their own, a source whose key the registry rejects is skipped with a warning, and any other failure ends the command; the README gives the order, which is provisional ([#165](https://github.com/quiltdata/quiltx/pull/165))
+- `QUILT_AUTH_DIR` moves the key store, which is new to quiltx; the store also keeps a `credentials.json.lock` file beside `credentials.json`, taken for each change ([#165](https://github.com/quiltdata/quiltx/pull/165))
+- A catalog whose `config.json` has no `registryUrl` is no longer assumed to be its own registry: discovery now fails with `invalid_registry_endpoint` ([#165](https://github.com/quiltdata/quiltx/pull/165))
 - Building quiltx from source (the sdist, or a checkout) now needs Rust 1.99 or newer, the same as the rest of the Quilt Rust code. The `quiltx-core` crate uses the 2024 edition, and a checkout pins Rust 1.100.0 in `rust-toolchain.toml`, which CI and the release wheels build with
 
 ### Removed

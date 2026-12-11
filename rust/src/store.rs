@@ -145,23 +145,18 @@ pub(crate) fn store_catalogs(py: Python<'_>) -> PyResult<Vec<String>> {
 /// stored key, else `None`. QuiltX keeps no interactive session record, so
 /// the ladder's interactive step never applies.
 #[pyfunction]
-#[pyo3(signature = (catalog, explicit=None, skip_store=false, keyring=None))]
+#[pyo3(signature = (catalog, explicit=None, keyring=None))]
 pub(crate) fn select_key<'py>(
     py: Python<'py>,
     catalog: &str,
     explicit: Option<&str>,
-    skip_store: bool,
     keyring: Option<Py<PyAny>>,
 ) -> PyResult<Option<(&'static str, Bound<'py, PyDict>)>> {
     let id = identity(catalog)?;
     let store = open(keyring)?;
     let explicit = explicit.map(Secret::new);
     let selected = py
-        .detach(|| {
-            select(AuthMode::Auto, explicit.as_ref(), false, || {
-                if skip_store { Ok(None) } else { store.get(&id) }
-            })
-        })
+        .detach(|| select(AuthMode::Auto, explicit.as_ref(), false, || store.get(&id)))
         .map_err(|e| auth_err(&e))?;
     Ok(match selected {
         Selected::Explicit(key) => Some(("explicit", entry(py, &StoredKey::new(key))?)),

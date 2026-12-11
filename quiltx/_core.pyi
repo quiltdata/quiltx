@@ -67,6 +67,5 @@ def store_catalogs() -> list[str]: ...
 def select_key(
     catalog: str,
     explicit: str | None = None,
-    skip_store: bool = False,
     keyring: Keyring | None = None,
 ) -> tuple[Literal["explicit", "stored"], dict[str, Any]] | None: ...

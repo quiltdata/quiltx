@@ -1,15 +1,13 @@
 """quiltx authentication: credential resolution, storage and catalog login.
 
 This subpackage holds every piece of quiltx's catalog authentication, split by
-responsibility. The protocol, the key store and the selection ladder are the
-``quilt-auth`` crate that Quilt's own clients share, reached through
-``quiltx._core``. No module here imports quilt3.
+responsibility. The protocol and the key store are the ``quilt-auth`` crate,
+reached through ``quiltx._core``. No module here imports quilt3.
 
-* :mod:`quiltx.auth.resolve` - the API-key ladder (flag or ``api_key=``,
-  ``QUILT_API_KEY`` when ``QUILT_REGISTRY_URL`` binds it, the store, then the
-  interactive login). Its public names are re-exported here, so
+* :mod:`quiltx.auth.resolve` - the API-key ladder (flag or ``api_key=``, then
+  auto mode's sources). Its public names are re-exported here, so
   ``from quiltx.auth import resolve_cli`` keeps working.
-* :mod:`quiltx.auth.store` - the shared key store and its keyring backend.
+* :mod:`quiltx.auth.store` - the key store and its keyring backend.
   Formerly ``quiltx.credentials``.
 * :mod:`quiltx.auth.registry` - discovery, sign-in, minting and validation
   against a catalog's registry. Formerly ``quiltx.quilt_auth``.

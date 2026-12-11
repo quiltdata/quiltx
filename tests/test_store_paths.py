@@ -1,4 +1,4 @@
-"""The compiled core against what it must agree with.
+"""Where the store lives, and that the CLI needs the compiled core.
 
 The store's directory must be quiltx's own, so the path tests set
 ``XDG_DATA_HOME`` and ``HOME`` to every combination that changes the answer
@@ -44,7 +44,9 @@ def core_data_home() -> Outcome:
 # ---------------------------------------------------------------------------
 
 
-def test_the_store_is_in_quiltxs_data_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_store_is_in_quiltxs_data_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("QUILT_AUTH_DIR", raising=False)
     assert core_data_home() == quiltx_data_home()
     assert _native.store_dir() == Path(platformdirs.user_data_path("quiltx"))

@@ -28,7 +28,7 @@ accepted as `--catalog` arguments and normalized to the bare DNS.
 
 Keys go in the OS keyring (service `quiltx`), or, where there is no keyring, an
 owner-only `credentials.json` in quiltx's data directory. `QUILT_AUTH_DIR` moves
-the store. Keys saved by earlier quiltx releases keep working.
+the store.
 
 For CI, use `--no-store` to avoid keyring and plaintext-file persistence. The
 command prints only the minted key to stdout, so it can be captured for reuse:
@@ -51,10 +51,14 @@ as `QUILT_REGISTRY_URL`, and is never sent to any other. Without
 `QUILT_REGISTRY_URL`, quiltx ignores `QUILT_API_KEY` with a warning.
 
 Without `--api-key` (or `api_key=` in Python), quiltx tries `QUILT_API_KEY`,
-then the stored key, then, on a terminal, an interactive login. A source whose key
-is rejected or cannot be read is skipped with one warning, and if none works the
-first failure is reported. A key passed explicitly is used alone. Once a key has
-worked, a later failure ends the command rather than switching to another key.
+then the stored key, then, on a terminal, an interactive login. This order and
+the skipping described next are provisional, pending quilt-specs#364. A source
+whose key the registry rejects is skipped with one warning that names the source
+used instead. Any other failure, such as a registry error or an unreachable
+registry, ends the command, and no key failure leads to the login. If no source
+works, the first failure is reported. A key passed explicitly is used alone.
+Once a key has worked, a later failure ends the command rather than switching to
+another key.
 
 ### Tools
 

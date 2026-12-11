@@ -1,18 +1,15 @@
 """Which API key an operation on a catalog uses.
 
 An explicit key, ``--api-key`` (CLI) or ``api_key=`` (API), is used alone,
-and its failure is the operation's. Without one, auto mode tries in order:
+and its failure is the operation's. Without one, auto mode tries the sources
+in ``AUTO_ORDER`` (the README says what it is, and that it is provisional).
 
-  1. ``QUILT_API_KEY`` when ``QUILT_REGISTRY_URL`` binds it to this catalog's
-     registry;
-  2. the key stored for the catalog;
-  3. CLI only: the interactive login, which mints and stores a key.
-
-A source that is absent is passed over. One that fails before the
-operation's first credential (the caller's ``acquire``) is skipped with a
-warning that never shows the key. If none works, the first failure is
-raised. Once a source has produced the first credential it is fixed: a later
-failure, such as a refused refresh, ends the operation.
+A source that is absent is passed over. One whose key the registry rejects
+before the operation's first credential (the caller's ``acquire``) is skipped
+with a warning that never shows the key. Any other failure ends the
+operation, and no failure moves on to the interactive login. Once a source
+has produced the first credential it is fixed: a later failure, such as a
+refused refresh, ends the operation.
 
 ``source`` is one of "flag", "env", "keyring", "auth-flow".
 
@@ -32,7 +29,11 @@ from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from quiltx.auth import _native
 from quiltx.auth import store as credentials
-from quiltx.auth.errors import CatalogAuthError, InvalidRegistryEndpoint
+from quiltx.auth.errors import (
+    ApiKeyRejected,
+    CatalogAuthError,
+    InvalidRegistryEndpoint,
+)
 
 if TYPE_CHECKING:
     from quiltx.stack import Catalog
@@ -41,6 +42,20 @@ CredentialSource = Literal["flag", "env", "keyring", "auth-flow"]
 
 API_KEY_ENV = "QUILT_API_KEY"
 REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
+
+# Auto mode's policy, all in one place. PROVISIONAL, pending Ernest's ruling in
+# quilt-specs#364 (`engine-selection`, open): the order, whether a failing
+# source is skipped, and which failures may be skipped are not approved.
+# ``AUTO_ORDER`` is the order sources are tried; "auth-flow" is the CLI-only
+# interactive login.
+AUTO_ORDER: tuple[CredentialSource, ...] = ("env", "keyring", "auth-flow")
+# False: the first present source wins and its failure is the error.
+FALL_THROUGH = True
+# Only these failures skip a source: the registry rejected its key. Every
+# other failure (5xx, unreachable, no role, unreadable store) ends the command.
+FALL_THROUGH_ON: tuple[type[Exception], ...] = (ApiKeyRejected,)
+# A failure never reaches these: no key failure mints a key or prompts.
+NEVER_AFTER_FAILURE: tuple[CredentialSource, ...] = ("auth-flow",)
 
 
 # Acquires the operation's first credential with a key; raises if it cannot.
@@ -56,7 +71,7 @@ class CredentialError(Exception):
     """Raised when credentials cannot be resolved."""
 
 
-_UNBOUND_WARNED = False
+_WARNED: set[str] = set()
 
 
 def _warn_unbound(why: str) -> None:
@@ -64,10 +79,9 @@ def _warn_unbound(why: str) -> None:
 
 
 def _warn_once(message: str) -> None:
-    global _UNBOUND_WARNED
-    if not _UNBOUND_WARNED:
+    if message not in _WARNED:
         print(message, file=sys.stderr)
-        _UNBOUND_WARNED = True
+        _WARNED.add(message)
 
 
 def env_api_key(catalog: "Catalog") -> str | None:
@@ -127,7 +141,7 @@ def _select(
     """*explicit* if given, else the stored key, else None."""
     # An explicit key never reads the store, so it must not start the keyring.
     keyring = None if explicit else credentials.keyring_backend()
-    selected = _native.select_key(catalog.catalog_name, explicit, False, keyring)
+    selected = _native.select_key(catalog.catalog_name, explicit, keyring=keyring)
     if selected is None:
         return None
     kind, entry = selected
@@ -163,6 +177,28 @@ _SOURCE_NAMES = {
 }
 
 
+def _warn_skipped(
+    catalog: "Catalog",
+    skipped: list[tuple[str, Exception]],
+    *,
+    using: str | None = None,
+    raised: Exception | None = None,
+) -> None:
+    """Warn of each source skipped, never one whose failure is being raised.
+
+    ``using`` names the source that took over, so a change of identity shows.
+    """
+    for source, exc in skipped:
+        if exc is raised:
+            continue
+        print(
+            f"WARNING: skipping {_SOURCE_NAMES[source]} for "
+            f"{catalog.catalog_name}: {exc}"
+            + (f"; using {using} instead" if using else ""),
+            file=sys.stderr,
+        )
+
+
 def _resolve(
     catalog: "Catalog",
     explicit: str | None,
@@ -175,9 +211,10 @@ def _resolve(
     """An explicit key alone, else the first auto source that works.
 
     A source fails if finding its key or ``acquire`` (the operation's first
-    credential) raises; it is skipped with a warning and the next tried. If
-    every source is absent or fails, the first failure is raised and every
-    other one warned.
+    credential) raises. A failure in ``FALL_THROUGH_ON`` is skipped with a
+    warning and the next source tried, except those in ``NEVER_AFTER_FAILURE``;
+    any other is raised. If every source is absent or skipped, the first
+    skipped failure is raised.
     """
     if explicit:
         found = _select(catalog, explicit, "flag")
@@ -186,18 +223,20 @@ def _resolve(
             acquire(found.api_key)
         return found
 
-    sources: list[tuple[CredentialSource, Callable[[], ResolvedCredentials | None]]]
-    sources = []
+    finders: dict[CredentialSource, Callable[[], ResolvedCredentials | None]] = {}
     env_key = env_api_key(catalog)
     if env_key:
-        sources.append(("env", lambda: _select(catalog, env_key, "env")))
+        finders["env"] = lambda: _select(catalog, env_key, "env")
     if not skip_keyring:
-        sources.append(("keyring", lambda: _select(catalog, None, "keyring")))
+        finders["keyring"] = lambda: _select(catalog, None, "keyring")
     if login:
-        sources.append(("auth-flow", lambda: _login(catalog)))
+        finders["auth-flow"] = lambda: _login(catalog)
+    sources = [(name, finders[name]) for name in AUTO_ORDER if name in finders]
 
-    first_error: Exception | None = None
-    for i, (source, find) in enumerate(sources):
+    skipped: list[tuple[str, Exception]] = []
+    for source, find in sources:
+        if skipped and source in NEVER_AFTER_FAILURE:
+            break
         try:
             found = find()
             if found is None:
@@ -209,19 +248,18 @@ def _resolve(
                 continue
             if acquire is not None:
                 acquire(found.api_key)
-            return found
         except (CatalogAuthError, CredentialError) as exc:
-            first_error = first_error or exc
-            # A failure not raised is shown, so a minted key's revoke advice
-            # is never lost.
-            if exc is not first_error or i + 1 < len(sources):
-                print(
-                    f"WARNING: skipping {_SOURCE_NAMES[source]} for "
-                    f"{catalog.catalog_name}: {exc}",
-                    file=sys.stderr,
-                )
-    if first_error is not None:
-        raise first_error
+            if not (FALL_THROUGH and isinstance(exc, FALL_THROUGH_ON)):
+                _warn_skipped(catalog, skipped, raised=exc)
+                raise
+            skipped.append((source, exc))
+            continue
+        _warn_skipped(catalog, skipped, using=_SOURCE_NAMES[source])
+        return found
+    if skipped:
+        # Every source failed or none was left that a failure may reach.
+        _warn_skipped(catalog, skipped[1:])
+        raise skipped[0][1]
     raise CredentialError(no_key)
 
 

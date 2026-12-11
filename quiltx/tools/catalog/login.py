@@ -67,7 +67,14 @@ def build_parser() -> argparse.ArgumentParser:
             "key directly. Use --no-store for ephemeral automation."
         ),
     )
-    add_catalog_args(parser, auth_required=True)
+    add_catalog_args(
+        parser,
+        auth_required=True,
+        api_key_help=(
+            "An existing catalog API key (qk_...) to validate and store. "
+            "QUILT_API_KEY is not read."
+        ),
+    )
     parser.add_argument(
         "--username",
         help="Catalog admin username for U/P -> API-key bootstrap.",
@@ -89,8 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-store",
         action="store_true",
         help=(
-            "Do not persist the API key; print only the key to stdout for "
-            "capture as QUILT_API_KEY."
+            "Do not persist the API key; print only the key to stdout, for use "
+            "as QUILT_API_KEY together with QUILT_REGISTRY_URL."
         ),
     )
     parser.add_argument(

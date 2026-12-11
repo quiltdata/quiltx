@@ -11,8 +11,17 @@ def env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+API_KEY_HELP = (
+    "Catalog API key (qk_...). Also accepted via QUILT_API_KEY, "
+    "for the catalog whose registry is QUILT_REGISTRY_URL."
+)
+
+
 def add_catalog_args(
-    parser: argparse.ArgumentParser, *, auth_required: bool = True
+    parser: argparse.ArgumentParser,
+    *,
+    auth_required: bool = True,
+    api_key_help: str = API_KEY_HELP,
 ) -> None:
     """Add standard catalog arguments to *parser*.
 
@@ -35,10 +44,7 @@ def add_catalog_args(
             "--api-key",
             dest="api_key",
             metavar="QK_...",
-            help=(
-                "Catalog API key (qk_...). Also accepted via QUILT_API_KEY, "
-                "for the catalog whose registry is QUILT_REGISTRY_URL."
-            ),
+            help=api_key_help,
         )
         parser.add_argument(
             "--insecure",

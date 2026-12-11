@@ -305,15 +305,23 @@ def _probe_auth_source(catalog: "Catalog", parsed_args: Any) -> str:
     request, so an env key is reported before its binding is checked.
     """
     from quiltx.auth import store as creds_module
-    from quiltx.auth.resolve import API_KEY_ENV
+    from quiltx.auth.resolve import API_KEY_ENV, REGISTRY_URL_ENV
 
     if getattr(parsed_args, "api_key", None):
         return "flag"
-    if os.environ.get(API_KEY_ENV):
+    # An env key counts only with a registry binding; whether it names this
+    # catalog's registry is not checked, as that needs a network call.
+    unbound = bool(os.environ.get(API_KEY_ENV)) and not (
+        os.environ.get(REGISTRY_URL_ENV, "").strip()
+    )
+    if os.environ.get(API_KEY_ENV) and not unbound:
         return "env"
-    if creds_module.has_credentials(catalog.catalog_name):
-        return "keyring"
-    return "none"
+    label = "keyring" if creds_module.has_credentials(catalog.catalog_name) else "none"
+    return (
+        f"{label} ({API_KEY_ENV} ignored: {REGISTRY_URL_ENV} not set)"
+        if unbound
+        else label
+    )
 
 
 def _print_verbose_preflight(
