@@ -168,7 +168,8 @@ def _resolve(
 
     A source fails if finding its key or ``acquire`` (the operation's first
     credential) raises; it is skipped with a warning and the next tried. If
-    every source is absent or fails, the first failure is raised.
+    every source is absent or fails, the first failure is raised and every
+    other one warned.
     """
     if explicit:
         found = _select(catalog, explicit, "flag")
@@ -203,7 +204,9 @@ def _resolve(
             return found
         except (CatalogAuthError, CredentialError) as exc:
             first_error = first_error or exc
-            if i + 1 < len(sources):
+            # A failure not raised is shown, so a minted key's revoke advice
+            # is never lost.
+            if exc is not first_error or i + 1 < len(sources):
                 print(
                     f"WARNING: skipping {_SOURCE_NAMES[source]} for "
                     f"{catalog.catalog_name}: {exc}",

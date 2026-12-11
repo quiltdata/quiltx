@@ -199,12 +199,31 @@ def test_an_unreadable_store_falls_through_to_the_login(monkeypatch, capsys):
     assert "No stored API key" not in err
 
 
+def test_a_key_minted_into_an_unwritable_store_is_reported(monkeypatch, capsys):
+    from quiltx.tools.catalog import login as login_tool
+
+    corrupt_store()
+    monkeypatch.setattr(
+        login_tool,
+        "_bootstrap_from_browser",
+        lambda *_a, **_kw: {"secret": "qk_orphan", "expires_at": None},
+    )
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(errors.CredentialStoreError):
+            auth.resolve_cli(catalog(), cli_args())
+    err = capsys.readouterr().err
+    assert "could not store it" in err and "Revoke it" in err
+    assert "qk_orphan" not in err
+
+
 def test_when_every_source_fails_the_first_error_is_raised(monkeypatch, capsys):
     bind_env(monkeypatch)
     corrupt_store()
     with pytest.raises(errors.ApiKeyRejected):
         auth.resolve_api(catalog(), acquire=rejecting("qk_env"))
-    assert capsys.readouterr().err.count("WARNING: skipping") == 1
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping") == 2
+    assert "skipping the stored API key" in err
     # Alone, the store's failure is the error.
     monkeypatch.delenv("QUILT_API_KEY")
     with pytest.raises(errors.CredentialStoreError):
