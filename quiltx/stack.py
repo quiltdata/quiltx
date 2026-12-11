@@ -55,9 +55,7 @@ class Catalog(CatalogContext):
     _api_key: str | None = field(default=None, init=False, repr=False)
     # quilt3 resolver token returned by bind_active_catalog; reset on __exit__.
     _bind_token: Any = field(default=None, init=False, repr=False)
-    # True after a successful ensure_auth(); short-circuits redundant
-    # lock/login work on every .admin access. Cleared by skip_keyring=True
-    # so the Story 8 retry path always re-runs the resolver and login.
+    # Avoid repeated authentication on each .admin access.
     _authenticated: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> "Catalog":
@@ -146,9 +144,7 @@ class Catalog(CatalogContext):
         """This catalog's API key, bound to its registry, for credential vending.
 
         The key comes from ``resolve_cli`` when *args* (the parsed CLI
-        namespace) is given, else ``resolve_api``. ``skip_keyring`` is set by
-        the retry envelope after an auth failure so the resolver re-prompts
-        instead of replaying the bad stored key ([06 §5 step 3]).
+        namespace) is given, else ``resolve_api``.
 
         *first* acquires the operation's first credential with a candidate's
         context, by default checking that the registry accepts the key; a
@@ -201,8 +197,7 @@ class Catalog(CatalogContext):
 
         # Idempotency guard: avoid redundant resolver and login calls on
         # repeated .admin accesses (e.g.
-        # acl.fetch_current_state hits .admin five times). The retry path
-        # passes skip_keyring=True, which we treat as a forced re-auth.
+        # acl.fetch_current_state hits .admin five times).
         if self._authenticated and not skip_keyring:
             return
 
@@ -256,8 +251,7 @@ T = TypeVar("T")
 def is_auth_error(exc: BaseException) -> bool:
     """Return True if *exc* is the quilt3 sentinel for an auth-rejected call.
 
-    Used to decide whether to bubble up to ``catalog_command``'s re-prompt
-    loop (Story 8 per-catalog re-auth) versus rendering an inline error.
+    Used to distinguish an auth rejection from an operation failure.
 
     Matches:
     - ``Exception("Authentication failed")`` from ``quilt3.session.login``
@@ -316,12 +310,12 @@ def _probe_auth_source(catalog: "Catalog", parsed_args: Any) -> str:
         os.environ.get(REGISTRY_URL_ENV, "").strip()
     )
     available = {
-        "auth-flow": not resolve._no_prompt_active(parsed_args)
+        "auth-flow": lambda: not resolve._no_prompt_active(parsed_args)
         and resolve._stdin_is_tty(),
-        "env": bool(os.environ.get(API_KEY_ENV)) and not unbound,
-        "keyring": creds_module.has_credentials(catalog.catalog_name),
+        "env": lambda: bool(os.environ.get(API_KEY_ENV)) and not unbound,
+        "keyring": lambda: creds_module.has_credentials(catalog.catalog_name),
     }
-    label = next((name for name in resolve.AUTO_ORDER if available[name]), "none")
+    label = next((name for name in resolve.AUTO_ORDER if available[name]()), "none")
     if unbound:
         label += f" ({API_KEY_ENV} ignored: {REGISTRY_URL_ENV} not set)"
     return label
@@ -393,28 +387,9 @@ def catalog_command(
             if _verbose_active(parsed_args):
                 _print_verbose_preflight(catalog, parsed_args, auth, bootstrap)
 
-            def invoke() -> T:
-                if auth:
-                    catalog.ensure_auth(parsed_args)
-                return wrapped(catalog, *args, **kwargs)
-
-            if not auth:
-                return invoke()
-
-            try:
-                return invoke()
-            except Exception as exc:
-                if not is_auth_error(exc):
-                    raise
-                print(
-                    f"Session expired for {catalog.catalog_name}. Re-authenticating...",
-                    file=sys.stderr,
-                )
-                # Per-catalog retry: re-run ensure_auth, skipping the keyring
-                # entry that just failed so the resolver falls through to
-                # prompt / env / flag (spec 06 §5 step 3).
-                catalog.ensure_auth(parsed_args, skip_keyring=True)
-                return wrapped(catalog, *args, **kwargs)
+            if auth:
+                catalog.ensure_auth(parsed_args)
+            return wrapped(catalog, *args, **kwargs)
 
         return wrapper
 

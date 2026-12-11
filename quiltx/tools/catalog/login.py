@@ -27,6 +27,7 @@ import socket
 import sys
 
 from dataclasses import dataclass
+from typing import Callable
 
 from quiltx.auth import registry as quilt_auth
 from quiltx.auth import store as credentials
@@ -199,6 +200,7 @@ def mint_api_key(
     expires_in_days: int = 365,
     store: bool = True,
     insecure: bool = False,
+    validate: Callable[[str], object] | None = None,
 ) -> MintedApiKey:
     """Mint a catalog API key and optionally store it."""
     if not 1 <= expires_in_days <= 365:
@@ -267,6 +269,16 @@ def mint_api_key(
     secret = str(result["secret"])
     expiry = result.get("expires_at")
     raw_expiry = expiry if isinstance(expiry, str) else None
+    if validate is not None:
+        try:
+            validate(secret)
+        except Exception:
+            print(
+                f"Minted API key '{name}' for {dns} but could not use it. "
+                "Revoke it in the catalog.",
+                file=sys.stderr,
+            )
+            raise
     if store:
         try:
             credentials.store(dns, secret, name=name, expires_at=raw_expiry)

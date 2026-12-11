@@ -120,9 +120,8 @@ def test_resolve_catalog_context_raises_without_config(tmp_path, monkeypatch) ->
         stack.resolve_catalog_context()
 
 
-def test_catalog_command_retries_after_auth_failure(monkeypatch) -> None:
+def test_catalog_command_does_not_repeat_after_auth_failure(monkeypatch) -> None:
     call_count = 0
-    ensure_auth_call_count = 0
 
     ctx = stack.Catalog(
         catalog_name="example.com",
@@ -134,13 +133,6 @@ def test_catalog_command_retries_after_auth_failure(monkeypatch) -> None:
         stack, "resolve_catalog_context", lambda _catalog=None, **kw: ctx
     )
 
-    # Patch ensure_auth on the instance so we can track calls on retry.
-    def _fake_ensure_auth(args: object = None) -> None:
-        nonlocal ensure_auth_call_count
-        ensure_auth_call_count += 1
-
-    object.__setattr__(ctx, "_ensure_auth_override", _fake_ensure_auth)
-
     @stack.catalog_command
     def guarded(stack_arg: stack.Catalog) -> str:
         nonlocal call_count
@@ -150,18 +142,9 @@ def test_catalog_command_retries_after_auth_failure(monkeypatch) -> None:
             raise Exception("Authentication failed. Check your credentials or API key.")
         return "ok"
 
-    # The ensure_auth on retry is tested in test_catalog_command_active_auth.py;
-    # here we just verify that retry happens (call_count == 2).
-    monkeypatch.setattr(
-        stack.Catalog,
-        "ensure_auth",
-        lambda self, args=None, *, skip_keyring=False: None,
-    )
-
-    result = guarded()
-
-    assert result == "ok"
-    assert call_count == 2
+    with pytest.raises(Exception, match="Authentication failed"):
+        guarded()
+    assert call_count == 1
 
 
 def test_catalog_command_does_not_catch_other_errors(monkeypatch) -> None:

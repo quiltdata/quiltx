@@ -1,24 +1,9 @@
-"""Which API key an operation on a catalog uses.
+"""Select one registry-bound key for an operation.
 
-An explicit key, ``--api-key`` (CLI) or ``api_key=`` (API), is used alone,
-and its failure is the operation's. Without one, auto mode tries the sources
-in ``AUTO_ORDER`` (the README says what it is).
-
-A source that is absent is passed over. One whose key the registry rejects
-before the operation's first credential (the caller's ``acquire``) is skipped
-with a warning that never shows the key. Any other failure ends the
-operation. Once a source
-has produced the first credential it is fixed: a later failure, such as a
-refused refresh, ends the operation.
-
-``source`` is one of "flag", "env", "keyring", "auth-flow".
-
-``QUILT_API_KEY`` applies only when the catalog's discovered registry has the
-origin of ``QUILT_REGISTRY_URL``. An unbound key is ignored with one warning
-that never shows it. A catalog given on the command line is never a binding.
-
-``skip_keyring=True`` skips the store: the retry envelope in
-``@catalog_command`` sets it after an auth failure to force the login.
+Only absent or rejected automatic candidates may be skipped before the first
+credential is acquired. After acquisition the identity is fixed. An explicit
+key is never skipped. The README describes the source order and environment
+binding.
 """
 
 from __future__ import annotations
@@ -43,12 +28,7 @@ CredentialSource = Literal["flag", "env", "keyring", "auth-flow"]
 API_KEY_ENV = "QUILT_API_KEY"
 REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
 
-# Auto mode's policy, all in one place, as Ernest ruled it on 2026-12-11 (8:21
-# AM PT, quilt-specs#364 `engine-selection`). An explicit key never reaches
-# here: it is used alone and never skipped. ``AUTO_ORDER`` is the order the
-# other sources are tried; "auth-flow" is the CLI-only interactive login.
-# (Ambient AWS credentials come last in the ruling, for data only; quiltx has
-# no such source, since it reads no package data with catalog credentials.)
+# Explicit keys bypass the automatic ladder.
 AUTO_ORDER: tuple[CredentialSource, ...] = ("auth-flow", "env", "keyring")
 # A skipped source falls through to the next, with a notice. False: the first
 # present source wins and its failure is the error.
@@ -153,7 +133,7 @@ def _select(
     )
 
 
-def _login(catalog: "Catalog") -> ResolvedCredentials:
+def _login(catalog: "Catalog", acquire: Acquire | None) -> ResolvedCredentials:
     """The CLI's interactive login, which mints and stores a key."""
     from quiltx.tools.catalog import login as login_tool
 
@@ -165,6 +145,7 @@ def _login(catalog: "Catalog") -> ResolvedCredentials:
             dns,
             no_prompt=False,
             insecure=catalog.insecure,
+            validate=acquire,
         )
     except login_tool.LoginError as exc:
         raise CredentialError(str(exc)) from exc
@@ -233,7 +214,7 @@ def _resolve(
     if not skip_keyring:
         finders["keyring"] = lambda: _select(catalog, None, "keyring")
     if login:
-        finders["auth-flow"] = lambda: _login(catalog)
+        finders["auth-flow"] = lambda: _login(catalog, acquire)
     sources = [(name, finders[name]) for name in AUTO_ORDER if name in finders]
 
     skipped: list[tuple[str, Exception]] = []
@@ -249,7 +230,7 @@ def _resolve(
                         file=sys.stderr,
                     )
                 continue
-            if acquire is not None:
+            if acquire is not None and source != "auth-flow":
                 acquire(found.api_key)
         except (CatalogAuthError, CredentialError) as exc:
             if not (FALL_THROUGH and isinstance(exc, FALL_THROUGH_ON)):

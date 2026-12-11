@@ -10,11 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Registry responses larger than 4 MiB now fail with `invalid_registry_response`, including HTTP error bodies, without buffering the full response or echoing it ([#165](https://github.com/quiltdata/quiltx/pull/165))
-- quiltx now keeps its API keys where it always has (OS keyring service `quiltx`, or `credentials.json` in its data directory) and signs in to the registry through the `quilt-auth` crate, so keys saved by earlier releases keep working. `--insecure` is only for a literal loopback address such as `127.0.0.1`, and `localhost` is refused ([#165](https://github.com/quiltdata/quiltx/pull/165))
-- `QUILT_API_KEY` applies only when `QUILT_REGISTRY_URL` names its registry, and `QUILTX_API_KEY` is no longer read. Without `--api-key` or `api_key=`, which fail on their own, a source whose key the registry rejects is skipped with a warning, and any other failure ends the command; the order is the interactive login on a terminal, then `QUILT_API_KEY`, then the stored key, as the README says ([#165](https://github.com/quiltdata/quiltx/pull/165))
-- `QUILT_AUTH_DIR` moves the key store, which is new to quiltx, and must be absolute: a relative override raises `CredentialStoreError` instead of saving keys under the current working directory. The store also keeps a `credentials.json.lock` file beside `credentials.json`, taken for each change ([#165](https://github.com/quiltdata/quiltx/pull/165))
-- A catalog whose `config.json` has no `registryUrl` is no longer assumed to be its own registry: discovery now fails with `invalid_registry_endpoint` ([#165](https://github.com/quiltdata/quiltx/pull/165))
+- Catalog sign-in and API-key storage use `quilt-auth`, preserving existing credentials and adding registry-bound `QUILT_API_KEY` in place of `QUILTX_API_KEY`. Automatic selection validates before replacing a saved key, keeps the selected identity after a command starts, and reads lower-priority sources only when needed ([#165](https://github.com/quiltdata/quiltx/pull/165))
+- Store writes use `credentials.json.lock`; `QUILT_AUTH_DIR` relocates the store and must be absolute. Registry discovery requires `registryUrl`, HTTP requires opted-in literal loopback, and responses over 4 MiB are rejected ([#165](https://github.com/quiltdata/quiltx/pull/165))
 - Building quiltx from source (the sdist, or a checkout) now needs Rust 1.99 or newer, the same as the rest of the Quilt Rust code. The `quiltx-core` crate uses the 2024 edition, and a checkout pins Rust 1.100.0 in `rust-toolchain.toml`, which CI and the release wheels build with
 
 ### Removed
