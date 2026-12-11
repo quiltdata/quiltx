@@ -304,6 +304,7 @@ def _probe_auth_source(catalog: "Catalog", parsed_args: Any) -> str:
     Pure inspection — never prompts, never writes to keyring, never sends a
     request, so an env key is reported before its binding is checked.
     """
+    from quiltx.auth import resolve
     from quiltx.auth import store as creds_module
     from quiltx.auth.resolve import API_KEY_ENV, REGISTRY_URL_ENV
 
@@ -314,14 +315,16 @@ def _probe_auth_source(catalog: "Catalog", parsed_args: Any) -> str:
     unbound = bool(os.environ.get(API_KEY_ENV)) and not (
         os.environ.get(REGISTRY_URL_ENV, "").strip()
     )
-    if os.environ.get(API_KEY_ENV) and not unbound:
-        return "env"
-    label = "keyring" if creds_module.has_credentials(catalog.catalog_name) else "none"
-    return (
-        f"{label} ({API_KEY_ENV} ignored: {REGISTRY_URL_ENV} not set)"
-        if unbound
-        else label
-    )
+    available = {
+        "auth-flow": not resolve._no_prompt_active(parsed_args)
+        and resolve._stdin_is_tty(),
+        "env": bool(os.environ.get(API_KEY_ENV)) and not unbound,
+        "keyring": creds_module.has_credentials(catalog.catalog_name),
+    }
+    label = next((name for name in resolve.AUTO_ORDER if available[name]), "none")
+    if unbound:
+        label += f" ({API_KEY_ENV} ignored: {REGISTRY_URL_ENV} not set)"
+    return label
 
 
 def _print_verbose_preflight(

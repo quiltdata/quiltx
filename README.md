@@ -50,14 +50,14 @@ messages go to stderr; the API key is the only stdout output in no-store mode.
 as `QUILT_REGISTRY_URL`, and is never sent to any other. Without
 `QUILT_REGISTRY_URL`, quiltx ignores `QUILT_API_KEY` with a warning.
 
-Without `--api-key` (or `api_key=` in Python), quiltx tries `QUILT_API_KEY`,
-then the stored key, then, on a terminal, an interactive login. This order and
-the skipping described next are provisional, pending quilt-specs#364. A source
-whose key the registry rejects is skipped with one warning that names the source
-used instead. Any other failure, such as a registry error or an unreachable
-registry, ends the command, and no key failure leads to the login. If no source
-works, the first failure is reported. A key passed explicitly is used alone.
-Once a key has worked, a later failure ends the command rather than switching to
+A key passed with `--api-key` (or `api_key=` in Python) is always used alone,
+and is never skipped. Without one, quiltx tries, on a terminal, an interactive
+login (not with `--no-prompt` or `QUILTX_NO_PROMPT`), then `QUILT_API_KEY`, then
+the stored key. A source that is absent is passed over. One whose key the
+registry rejects is skipped with one warning that names the source used instead.
+Any other failure, such as a registry error, an unreachable registry or a failed
+login, ends the command. If no source works, the first failure is reported. Once
+a key has worked, a later failure ends the command rather than switching to
 another key.
 
 ### Tools

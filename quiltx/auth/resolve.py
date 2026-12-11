@@ -2,12 +2,12 @@
 
 An explicit key, ``--api-key`` (CLI) or ``api_key=`` (API), is used alone,
 and its failure is the operation's. Without one, auto mode tries the sources
-in ``AUTO_ORDER`` (the README says what it is, and that it is provisional).
+in ``AUTO_ORDER`` (the README says what it is).
 
 A source that is absent is passed over. One whose key the registry rejects
 before the operation's first credential (the caller's ``acquire``) is skipped
 with a warning that never shows the key. Any other failure ends the
-operation, and no failure moves on to the interactive login. Once a source
+operation. Once a source
 has produced the first credential it is fixed: a later failure, such as a
 refused refresh, ends the operation.
 
@@ -43,16 +43,19 @@ CredentialSource = Literal["flag", "env", "keyring", "auth-flow"]
 API_KEY_ENV = "QUILT_API_KEY"
 REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
 
-# Auto mode's policy, all in one place. PROVISIONAL, pending Ernest's ruling in
-# quilt-specs#364 (`engine-selection`, open): the order, whether a failing
-# source is skipped, and which failures may be skipped are not approved.
-# ``AUTO_ORDER`` is the order sources are tried; "auth-flow" is the CLI-only
-# interactive login.
-AUTO_ORDER: tuple[CredentialSource, ...] = ("env", "keyring", "auth-flow")
-# False: the first present source wins and its failure is the error.
+# Auto mode's policy, all in one place, as Ernest ruled it on 2026-12-11 (8:21
+# AM PT, quilt-specs#364 `engine-selection`). An explicit key never reaches
+# here: it is used alone and never skipped. ``AUTO_ORDER`` is the order the
+# other sources are tried; "auth-flow" is the CLI-only interactive login.
+# (Ambient AWS credentials come last in the ruling, for data only; quiltx has
+# no such source, since it reads no package data with catalog credentials.)
+AUTO_ORDER: tuple[CredentialSource, ...] = ("auth-flow", "env", "keyring")
+# A skipped source falls through to the next, with a notice. False: the first
+# present source wins and its failure is the error.
 FALL_THROUGH = True
 # Only these failures skip a source: the registry rejected its key. Every
-# other failure (5xx, unreachable, no role, unreadable store) ends the command.
+# other failure (5xx, unreachable, no role, unreadable store, a failed login)
+# ends the command.
 FALL_THROUGH_ON: tuple[type[Exception], ...] = (ApiKeyRejected,)
 # A failure never reaches these: no key failure mints a key or prompts.
 NEVER_AFTER_FAILURE: tuple[CredentialSource, ...] = ("auth-flow",)

@@ -343,8 +343,8 @@ anything itself, so this crate only binds it to Python (`rust/src/`):
 
 Change protocol, store or ladder behavior in `quilt-auth`, not here. Auto
 mode's order and fall-through are the constants at the top of
-`quiltx/auth/resolve.py`, provisional pending quilt-specs#364; the README says
-what they are.
+`quiltx/auth/resolve.py`, as Ernest ruled them in quilt-specs#364; the README
+says what they are.
 `tests/test_store_paths.py` compares the store's directory with `platformdirs`
 on the machine running the test. After editing Rust, rebuild the extension into
 the venv with `uv sync --reinstall-package quiltx`. `./poe test` and
