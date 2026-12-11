@@ -28,14 +28,13 @@ def _context(fake_registry, key: str = KEY) -> _native.KeyContext:
 # --- discovery and endpoint binding -----------------------------------------
 
 
-def test_the_registry_is_the_one_config_json_names(fake_registry) -> None:
-    fake_registry.answer(
-        "GET", "/config.json", body={"registryUrl": "http://127.0.0.2:8080/prefix"}
-    )
-    assert (
-        quilt_auth.resolve_registry_url(fake_registry.url, insecure=True)
-        == "http://127.0.0.2:8080/prefix"
-    )
+@pytest.mark.parametrize(
+    "registry", ["http://127.0.0.2:8080/prefix", "http://127.0.0.2:8080"]
+)
+def test_the_registry_is_the_one_config_json_names(fake_registry, registry) -> None:
+    # quilt3 appends "/graphql", so a bare origin gains no trailing slash.
+    fake_registry.answer("GET", "/config.json", body={"registryUrl": registry})
+    assert quilt_auth.resolve_registry_url(fake_registry.url, insecure=True) == registry
     assert fake_registry.requests[0]["headers"].get("Authorization") is None
 
 

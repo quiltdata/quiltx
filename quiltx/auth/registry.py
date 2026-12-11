@@ -33,7 +33,7 @@ __all__ = [
 
 def resolve_registry_url(catalog_url: str, *, insecure: bool = False) -> str:
     """The registry URL that *catalog_url*'s ``config.json`` names."""
-    return _native.discover_registry(catalog_url, insecure=insecure)
+    return _native.discover_registry(catalog_url, insecure=insecure).rstrip("/")
 
 
 def sign_in(
@@ -120,4 +120,4 @@ def open_browser(url: str) -> bool:
 
 def browser_login_url(catalog_url: str, *, insecure: bool = False) -> str:
     """The registry's web login page, which shows a code after sign-in."""
-    return resolve_registry_url(catalog_url, insecure=insecure).rstrip("/") + "/login"
+    return resolve_registry_url(catalog_url, insecure=insecure) + "/login"
