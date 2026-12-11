@@ -25,9 +25,10 @@ def test_patching_a_legacy_name_reaches_the_real_module(monkeypatch) -> None:
     from quiltx import credentials as legacy
     from quiltx.auth import store
 
-    monkeypatch.setattr(legacy, "_keyring_available", lambda: False)
+    sentinel = object()
+    monkeypatch.setattr(legacy, "keyring_backend", lambda: sentinel)
 
-    assert store._keyring_available() is False
+    assert store.keyring_backend() is sentinel
 
 
 def test_package_exports_the_resolver_surface() -> None:
@@ -37,15 +38,6 @@ def test_package_exports_the_resolver_surface() -> None:
     for name in auth.__all__:
         assert getattr(auth, name) is getattr(resolve, name)
     assert {"resolve_cli", "resolve_api", "CredentialError"} <= set(auth.__all__)
-
-
-def test_facade_re_exports_registry_credentials_api() -> None:
-    from quiltx import quilt3_facade
-    from quiltx.auth import session
-
-    assert quilt3_facade.CatalogCredentialsError is session.CatalogCredentialsError
-    assert quilt3_facade.catalog_sts_account_id is session.catalog_sts_account_id
-    assert quilt3_facade.QUILT_CREDENTIALS_METHOD == session.QUILT_CREDENTIALS_METHOD
 
 
 def test_alias_names_are_visible_to_type_checkers() -> None:

@@ -52,7 +52,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
-      # The Python-free surface a Rust consumer (quilt-rs) depends on.
+      # Without the `python` feature the crate builds empty, with no PyO3.
       - name: Clippy without Python
         run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Test without Python

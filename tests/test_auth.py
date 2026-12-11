@@ -1,40 +1,46 @@
-"""Tests for quiltx.auth API-key resolver."""
+"""Tests for quiltx.auth's API-key ladder and QUILT_API_KEY's binding."""
 
 from __future__ import annotations
 
+import io
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from quiltx import auth
+from quiltx.auth import errors
 from quiltx.auth import store as credentials
+from quiltx.auth.resolve import AUTO_ORDER
 from quiltx.stack import Catalog
 
-FAKE_CATALOG = Catalog(
-    catalog_name="nightly.quilttest.com",
-    catalog_url="https://nightly.quilttest.com",
-    source="flag",
-)
+DNS = "nightly.quilttest.com"
+REGISTRY = "https://nightly-registry.quilttest.com"
 
 
-def _no_keyring(monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: False)
+def catalog(registry: str | None = REGISTRY) -> Catalog:
+    """A catalog whose registry is already known, so nothing is discovered."""
+    made = Catalog(catalog_name=DNS, catalog_url=f"https://{DNS}", source="flag")
+    if registry is not None:
+        object.__setattr__(made, "_registry_url", registry)
+    return made
 
 
-def _tmp_fallback(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        credentials, "_fallback_path", lambda: tmp_path / "credentials.json"
-    )
-    monkeypatch.setattr(
-        credentials, "_index_path", lambda: tmp_path / "credentials_index.json"
-    )
-    monkeypatch.setattr(credentials, "_FILE_FALLBACK_WARNED", False)
+def cli_args(api_key: str | None = None, no_prompt: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(api_key=api_key, no_prompt=no_prompt)
 
 
-def _clear_env(monkeypatch):
-    monkeypatch.delenv("QUILTX_API_KEY", raising=False)
-    monkeypatch.delenv("QUILTX_NO_PROMPT", raising=False)
+def bind_env(monkeypatch, key: str = "qk_env", registry: str | None = REGISTRY):
+    monkeypatch.setenv("QUILT_API_KEY", key)
+    if registry is not None:
+        monkeypatch.setenv("QUILT_REGISTRY_URL", registry)
+
+
+def corrupt_store() -> None:
+    """Make any read of the store fail, to show when it is read."""
+    path = credentials.store_dir() / "credentials.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json")
 
 
 # ---------------------------------------------------------------------------
@@ -42,122 +48,395 @@ def _clear_env(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_cli_flag(monkeypatch):
-    """--api-key flag is top priority."""
-    _clear_env(monkeypatch)
-    args = SimpleNamespace(api_key="qk_flag", no_prompt=False)
-    result = auth.resolve_cli(FAKE_CATALOG, args)
-    assert result.api_key == "qk_flag"
-    assert result.source == "flag"
+def test_cli_flag_comes_first(monkeypatch):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    result = auth.resolve_cli(catalog(), cli_args("qk_flag"))
+    assert result == ("qk_flag", "flag")
 
 
-def test_cli_env_var(monkeypatch):
-    """QUILTX_API_KEY is used when no flag."""
-    monkeypatch.setenv("QUILTX_API_KEY", "qk_env")
-    args = SimpleNamespace(api_key=None, no_prompt=False)
-    result = auth.resolve_cli(FAKE_CATALOG, args)
-    assert result.api_key == "qk_env"
-    assert result.source == "env"
+ORDERS = [
+    pytest.param(AUTO_ORDER, id="shipped"),
+    pytest.param(("env", "auth-flow", "keyring"), id="login-before-store"),
+    pytest.param(("keyring", "env", "auth-flow"), id="store-first"),
+]
 
 
-def test_cli_no_creds_raises_in_headless(monkeypatch, tmp_path):
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    args = SimpleNamespace(api_key=None, no_prompt=True)
-    with pytest.raises(auth.CredentialError, match="No API key available"):
-        auth.resolve_cli(FAKE_CATALOG, args)
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize(
+    "present",
+    [
+        {"env"},
+        {"keyring"},
+        {"auth-flow"},
+        {"env", "keyring"},
+        {"env", "auth-flow"},
+        {"keyring", "auth-flow"},
+        {"env", "keyring", "auth-flow"},
+    ],
+    ids=lambda p: "+".join(sorted(p)),
+)
+def test_auto_takes_the_first_present_source_in_auto_order(monkeypatch, order, present):
+    """The one place the order is tested: it follows ``resolve.AUTO_ORDER``.
 
-
-def test_cli_keyring(monkeypatch, tmp_path):
-    """Keyring entry is found at step 3."""
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    credentials.set("nightly.quilttest.com", "qk_keyring")
-    args = SimpleNamespace(api_key=None, no_prompt=False)
-    result = auth.resolve_cli(FAKE_CATALOG, args)
-    assert result.api_key == "qk_keyring"
-    assert result.source == "keyring"
-
-
-def test_cli_skip_keyring(monkeypatch, tmp_path):
-    """skip_keyring=True forces fallthrough to prompt/env even with stored entry."""
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    credentials.set("nightly.quilttest.com", "qk_keyring")
-    args = SimpleNamespace(api_key=None, no_prompt=True)
-    with pytest.raises(auth.CredentialError, match="No API key available"):
-        auth.resolve_cli(FAKE_CATALOG, args, skip_keyring=True)
-
-
-def test_cli_auth_flow_mints_and_stores_key(monkeypatch, tmp_path):
-    """Interactive auth flow mints and stores an API key."""
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    args = SimpleNamespace(api_key=None, no_prompt=False)
-
+    The first row is the shipped order, ruled in quilt-specs#364
+    `engine-selection`; a change to the order is a change to ``AUTO_ORDER``.
+    """
+    from quiltx.auth import resolve
     from quiltx.tools.catalog import login as login_tool
 
-    def fake_mint(catalog_url, dns, **_kw):
-        assert catalog_url == "https://nightly.quilttest.com"
-        assert dns == "nightly.quilttest.com"
-        credentials.store(dns, "qk_minted", name="minted", expires_at=None)
-        return login_tool.MintedApiKey(
-            secret="qk_minted", name="minted", expires_at=None
-        )
-
-    monkeypatch.setattr(login_tool, "mint_api_key", fake_mint)
-
-    with (patch("sys.stdin.isatty", return_value=True),):
-        result = auth.resolve_cli(FAKE_CATALOG, args)
-
-    assert result.api_key == "qk_minted"
-    assert result.source == "auth-flow"
-    stored = credentials.get("nightly.quilttest.com")
-    assert stored is not None
-    assert stored["api_key"] == "qk_minted"
-    assert stored.get("name") == "minted"
-    assert stored.get("expires_at") is None
+    monkeypatch.setattr(resolve, "AUTO_ORDER", order)
+    if "env" in present:
+        bind_env(monkeypatch)
+    if "keyring" in present:
+        credentials.store(DNS, "qk_stored")
+    monkeypatch.setattr(
+        login_tool,
+        "mint_api_key",
+        lambda *_a, **_kw: login_tool.MintedApiKey("qk_minted", "m", None),
+    )
+    expected = next(name for name in order if name in present)
+    key = {"env": "qk_env", "keyring": "qk_stored", "auth-flow": "qk_minted"}
+    with patch("sys.stdin.isatty", return_value="auth-flow" in present):
+        result = auth.resolve_cli(catalog(), cli_args(no_prompt=False))
+    assert result == (key[expected], expected)
 
 
-def test_cli_auth_flow_error_propagates(monkeypatch, tmp_path):
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    args = SimpleNamespace(api_key=None, no_prompt=False)
+def test_cli_headless_without_a_key_raises():
+    with pytest.raises(auth.CredentialError, match="No API key available"):
+        auth.resolve_cli(catalog(), cli_args(no_prompt=True))
 
+
+def test_cli_quiltx_no_prompt_env_blocks_the_login(monkeypatch):
+    monkeypatch.setenv("QUILTX_NO_PROMPT", "1")
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(auth.CredentialError, match="No API key available"):
+            auth.resolve_cli(catalog(), cli_args())
+
+
+def test_cli_skip_keyring_ignores_the_stored_key():
+    credentials.store(DNS, "qk_stored")
+    with pytest.raises(auth.CredentialError, match="No API key available"):
+        auth.resolve_cli(catalog(), cli_args(no_prompt=True), skip_keyring=True)
+
+
+def test_cli_login_mints_a_key_for_the_catalog(monkeypatch):
+    from quiltx.tools.catalog import login as login_tool
+
+    seen = {}
+
+    def fake_bootstrap(catalog_url, dns, **kwargs):
+        seen.update(catalog_url=catalog_url, dns=dns, **kwargs)
+        return {"secret": "qk_minted", "expires_at": "2027-05-04T00:00:00Z"}
+
+    monkeypatch.setattr(login_tool, "_bootstrap_from_browser", fake_bootstrap)
+    loopback = Catalog(
+        catalog_name="127.0.0.1:3000",
+        catalog_url="http://127.0.0.1:3000",
+        source="flag",
+        insecure=True,
+    )
+    credentials.store(loopback.catalog_name, "qk_stored")
+    checked = []
+
+    def acquire(key):
+        checked.append((key, credentials.get(loopback.catalog_name)["api_key"]))
+
+    with patch("sys.stdin.isatty", return_value=True):
+        result = auth.resolve_cli(loopback, cli_args(), acquire=acquire)
+    assert result == ("qk_minted", "auth-flow")
+    assert checked == [("qk_minted", "qk_stored")]
+    assert (
+        credentials.get(loopback.catalog_name)["expires_at"] == "2027-05-04T00:00:00Z"
+    )
+    assert seen["catalog_url"] == "http://127.0.0.1:3000"
+    assert seen["dns"] == "127.0.0.1:3000"
+    assert seen["insecure"] is True
+
+
+def test_cli_login_error_propagates(monkeypatch):
     from quiltx.tools.catalog import login as login_tool
 
     def fake_mint(*_a, **_kw):
         raise login_tool.LoginError("No code provided.")
 
     monkeypatch.setattr(login_tool, "mint_api_key", fake_mint)
-
-    with (patch("sys.stdin.isatty", return_value=True),):
+    with patch("sys.stdin.isatty", return_value=True):
         with pytest.raises(auth.CredentialError, match="No code provided"):
-            auth.resolve_cli(FAKE_CATALOG, args)
+            auth.resolve_cli(catalog(), cli_args())
 
 
-def test_cli_no_prompt_flag_blocks_interactive(monkeypatch, tmp_path):
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    args = SimpleNamespace(api_key=None, no_prompt=True)
-    with pytest.raises(auth.CredentialError):
-        auth.resolve_cli(FAKE_CATALOG, args)
+@pytest.mark.parametrize("stdin", ["closed", None])
+def test_cli_flag_and_stored_key_need_no_stdin(monkeypatch, stdin):
+    if stdin == "closed":
+        stdin = io.StringIO()
+        stdin.close()
+    monkeypatch.setattr("sys.stdin", stdin)
+    assert auth.resolve_cli(catalog(), cli_args("qk_flag")) == ("qk_flag", "flag")
+    credentials.store(DNS, "qk_stored")
+    assert auth.resolve_cli(catalog(), cli_args()) == ("qk_stored", "keyring")
 
 
-def test_cli_quiltx_no_prompt_env(monkeypatch, tmp_path):
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("QUILTX_NO_PROMPT", "1")
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    args = SimpleNamespace(api_key=None, no_prompt=False)
-    with pytest.raises(auth.CredentialError):
-        auth.resolve_cli(FAKE_CATALOG, args)
+def test_a_blank_flag_falls_through_and_a_whitespace_one_is_refused():
+    credentials.store(DNS, "qk_stored")
+    assert auth.resolve_cli(catalog(), cli_args("")) == ("qk_stored", "keyring")
+    with pytest.raises(errors.InvalidInput, match="blank"):
+        auth.resolve_cli(catalog(), cli_args("  "))
+
+
+# ---------------------------------------------------------------------------
+# The store is read only when no explicit key was given
+# ---------------------------------------------------------------------------
+
+
+def test_an_explicit_key_does_not_read_the_store(monkeypatch):
+    def no_keyring():
+        raise AssertionError("started the keyring")
+
+    monkeypatch.setattr(credentials, "keyring_backend", no_keyring)
+    corrupt_store()
+    assert auth.resolve_cli(catalog(), cli_args("qk_flag")) == ("qk_flag", "flag")
+    assert auth.resolve_api(catalog(), api_key="qk_kw") == ("qk_kw", "flag")
+    bind_env(monkeypatch)
+    assert auth.resolve_api(catalog()) == ("qk_env", "env")
+
+
+# ---------------------------------------------------------------------------
+# Auto mode skips a source that fails before the first credential
+# ---------------------------------------------------------------------------
+
+
+def rejecting(*keys: str):
+    """An acquire that refuses *keys*, as the registry answers 401."""
+
+    def acquire(api_key: str) -> None:
+        if api_key in keys:
+            raise errors.ApiKeyRejected("the registry rejected the API key")
+
+    return acquire
+
+
+def fake_login(monkeypatch, secret: str = "qk_minted") -> None:
+    from quiltx.tools.catalog import login as login_tool
+
+    monkeypatch.setattr(
+        login_tool,
+        "_bootstrap_from_browser",
+        lambda *_a, **_kw: {"secret": secret, "expires_at": "2027-05-04T00:00:00Z"},
+    )
+
+
+def test_a_rejected_env_key_falls_through_to_the_stored_key(monkeypatch, capsys):
+    bind_env(monkeypatch, key="qk_secret_env_key")
+    credentials.store(DNS, "qk_stored")
+    acquire = rejecting("qk_secret_env_key")
+    assert auth.resolve_api(catalog(), acquire=acquire) == ("qk_stored", "keyring")
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping") == 1
+    assert "skipping QUILT_API_KEY" in err and "rejected" in err
+    assert "using the stored API key instead" in err
+    assert "qk_secret_env_key" not in err
+
+
+def test_an_unreadable_store_ends_the_command(capsys):
+    corrupt_store()
+    with pytest.raises(errors.CredentialStoreError):
+        auth.resolve_cli(catalog(), cli_args(no_prompt=True), acquire=rejecting())
+    assert "WARNING: skipping" not in capsys.readouterr().err
+
+
+def test_a_key_minted_into_an_unwritable_store_is_reported(monkeypatch, capsys):
+    from quiltx.tools.catalog import login as login_tool
+
+    def unwritable(*_a, **_kw):
+        raise errors.CredentialStoreError("the store cannot be written")
+
+    monkeypatch.setattr(credentials, "store", unwritable)
+    monkeypatch.setattr(
+        login_tool,
+        "_bootstrap_from_browser",
+        lambda *_a, **_kw: {"secret": "qk_orphan", "expires_at": None},
+    )
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(auth.CredentialError) as raised:
+            auth.resolve_cli(catalog(), cli_args())
+    assert "could not store it" in str(raised.value)
+    assert "Revoke it" in str(raised.value)
+    assert "qk_orphan" not in str(raised.value) + capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bound_env", [False, True])
+def test_a_rejected_minted_key_preserves_the_stored_fallback(
+    monkeypatch, capsys, bound_env
+):
+    if bound_env:
+        bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    fake_login(monkeypatch, secret="qk_minted")
+    tried = []
+
+    def acquire(key):
+        tried.append(key)
+        rejecting("qk_minted")(key)
+
+    with patch("sys.stdin.isatty", return_value=True):
+        try:
+            result = auth.resolve_cli(catalog(), cli_args(), acquire=acquire)
+        except errors.ApiKeyRejected as exc:
+            result = exc
+    expected = ("qk_env", "env") if bound_env else ("qk_stored", "keyring")
+    assert result == expected
+    assert tried == ["qk_minted", expected[0]]
+    assert credentials.get(DNS)["api_key"] == "qk_stored"
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping the interactive login") == 1
+    assert "Revoke it" in err
+    assert "qk_minted" not in err
+
+
+def test_a_failed_login_ends_the_command(monkeypatch):
+    from quiltx.tools.catalog import login as login_tool
+
+    def failing(*_a, **_kw):
+        raise login_tool.LoginError("No code provided.")
+
+    monkeypatch.setattr(login_tool, "mint_api_key", failing)
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(auth.CredentialError, match="No code provided"):
+            auth.resolve_cli(catalog(), cli_args(), acquire=rejecting())
+
+
+def test_an_explicit_key_is_never_skipped_for_the_login(monkeypatch):
+    fake_login(monkeypatch)
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(errors.ApiKeyRejected):
+            auth.resolve_cli(
+                catalog(), cli_args("qk_flag"), acquire=rejecting("qk_flag")
+            )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        errors.RegistryFailure("the registry answered 503"),
+        errors.RegistryUnreachable("could not reach the registry"),
+        errors.InvalidRegistryResponse("not a registry answer"),
+        errors.NoRole("the user has no role"),
+        errors.CredentialStoreError("the store is unreadable"),
+    ],
+    ids=lambda e: e.code,
+)
+@pytest.mark.parametrize("source", ["env", "auth-flow"])
+def test_only_a_rejected_key_is_skipped(monkeypatch, capsys, failure, source):
+    """A transient or other failure ends the command; it never changes who acts."""
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    fake_login(monkeypatch)
+    tried = []
+
+    def acquire(api_key: str) -> None:
+        tried.append(api_key)
+        raise failure
+
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(type(failure)):
+            auth.resolve_cli(
+                catalog(), cli_args(no_prompt=source == "env"), acquire=acquire
+            )
+    assert tried == ["qk_env" if source == "env" else "qk_minted"]
+    assert credentials.get(DNS)["api_key"] == "qk_stored"
+    err = capsys.readouterr().err
+    assert "WARNING: skipping" not in err
+    if source == "auth-flow":
+        assert "Revoke it" in err
+        assert "qk_minted" not in err
+
+
+def test_a_failure_after_a_skipped_source_is_raised_with_the_skip_warned(
+    monkeypatch, capsys
+):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+
+    def acquire(api_key: str) -> None:
+        if api_key == "qk_env":
+            raise errors.ApiKeyRejected("the registry rejected the API key")
+        raise errors.RegistryFailure("the registry answered 503")
+
+    with pytest.raises(errors.RegistryFailure):
+        auth.resolve_api(catalog(), acquire=acquire)
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping QUILT_API_KEY") == 1
+    assert "503" not in err
+
+
+def test_without_fall_through_the_first_source_wins(monkeypatch):
+    from quiltx.auth import resolve
+
+    monkeypatch.setattr(resolve, "FALL_THROUGH", False)
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    with pytest.raises(errors.ApiKeyRejected):
+        auth.resolve_api(catalog(), acquire=rejecting("qk_env"))
+
+
+def test_a_rejected_explicit_key_fails_closed(monkeypatch, capsys):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    fake_login(monkeypatch)
+    with pytest.raises(errors.ApiKeyRejected):
+        auth.resolve_api(catalog(), api_key="qk_kw", acquire=rejecting("qk_kw"))
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(errors.ApiKeyRejected):
+            auth.resolve_cli(
+                catalog(), cli_args("qk_flag"), acquire=rejecting("qk_flag")
+            )
+    assert "WARNING: skipping" not in capsys.readouterr().err
+
+
+def test_the_catalog_skips_a_key_its_registry_rejects(
+    monkeypatch, fake_registry, capsys
+):
+    bind_env(monkeypatch, key="qk_env", registry=fake_registry.url)
+    local = Catalog.from_dns(
+        fake_registry.url.removeprefix("http://"), source="flag", insecure=True
+    )
+    credentials.store(local.catalog_name, "qk_stored")
+    fake_registry.answer("POST", "/graphql", status=401, body={})
+    fake_registry.answer("POST", "/graphql", body={"data": {"me": {"name": "u"}}})
+    assert local.key_context().registry_url.startswith(fake_registry.url)
+    assert local._resolved_key == "qk_stored"
+    assert fake_registry.bearers("/graphql") == ["Bearer qk_env", "Bearer qk_stored"]
+    assert capsys.readouterr().err.count("WARNING: skipping QUILT_API_KEY") == 1
+
+
+def test_a_refresh_failure_after_the_first_credential_fails_closed(
+    monkeypatch, fake_registry
+):
+    import datetime as dt
+
+    from quiltx.auth import _native, session
+
+    def expiring(key_id: str, seconds: int) -> dict[str, str]:
+        when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)
+        return fake_registry.vend_body(key_id, when.isoformat())
+
+    vend = "/api/auth/get_credentials"
+    bind_env(monkeypatch, key="qk_env", registry=fake_registry.url)
+    local = Catalog.from_dns(
+        fake_registry.url.removeprefix("http://"), source="flag", insecure=True
+    )
+    credentials.store(local.catalog_name, "qk_stored")
+    fake_registry.answer("GET", vend, body=expiring("ASIAFIRST", 3600))
+    fake_registry.answer("GET", vend, body=expiring("ASIALOAD", 60))
+    fake_registry.answer("GET", vend, status=401, body={})
+    context = local.key_context(first=_native.vend)
+    creds = session.catalog_botocore_session(context).get_credentials()
+    with pytest.raises(errors.ApiKeyRejected):
+        creds.get_frozen_credentials()
+    assert set(fake_registry.bearers(vend)) == {"Bearer qk_env"}
 
 
 # ---------------------------------------------------------------------------
@@ -165,321 +444,168 @@ def test_cli_quiltx_no_prompt_env(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_api_env_var(monkeypatch):
-    monkeypatch.setenv("QUILTX_API_KEY", "qk_api_env")
-    result = auth.resolve_api(FAKE_CATALOG)
-    assert result.api_key == "qk_api_env"
-    assert result.source == "env"
+def test_api_kwarg_comes_first(monkeypatch):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    assert auth.resolve_api(catalog(), api_key="qk_kw") == ("qk_kw", "flag")
 
 
-def test_api_keyring(monkeypatch, tmp_path):
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    credentials.set("nightly.quilttest.com", "qk_api_kring")
-    result = auth.resolve_api(FAKE_CATALOG)
-    assert result.api_key == "qk_api_kring"
-    assert result.source == "keyring"
+def test_api_without_a_key_raises_without_prompting():
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(auth.CredentialError, match="Pass api_key="):
+            auth.resolve_api(catalog())
 
 
-def test_api_no_prompt_raises(monkeypatch, tmp_path):
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
+def test_api_skip_keyring_ignores_the_stored_key():
+    credentials.store(DNS, "qk_stored")
     with pytest.raises(auth.CredentialError):
-        auth.resolve_api(FAKE_CATALOG)
-
-
-def test_api_kwarg_takes_priority(monkeypatch, tmp_path):
-    monkeypatch.setenv("QUILTX_API_KEY", "qk_env")
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    credentials.set("nightly.quilttest.com", "qk_stored")
-
-    result = auth.resolve_api(FAKE_CATALOG, api_key="qk_kw")
-    assert result.api_key == "qk_kw"
-    assert result.source == "flag"
-
-
-def test_api_skip_keyring(monkeypatch, tmp_path):
-    _clear_env(monkeypatch)
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    credentials.set("nightly.quilttest.com", "qk_stored")
-    with pytest.raises(auth.CredentialError):
-        auth.resolve_api(FAKE_CATALOG, skip_keyring=True)
+        auth.resolve_api(catalog(), skip_keyring=True)
 
 
 # ---------------------------------------------------------------------------
-# Wrapper short-circuits (store and isatty must not run on a flag/env hit)
+# QUILT_API_KEY is bound by QUILT_REGISTRY_URL
 # ---------------------------------------------------------------------------
 
 
-def _raising_get(monkeypatch, exc: BaseException):
-    calls: list[str] = []
-
-    def get(dns: str):
-        calls.append(dns)
-        raise exc
-
-    monkeypatch.setattr(credentials, "get", get)
-    return calls
-
-
-def test_cli_flag_does_not_call_the_store_even_when_get_raises(monkeypatch) -> None:
-    _clear_env(monkeypatch)
-    calls = _raising_get(monkeypatch, ValueError("store should not be called"))
-    args = SimpleNamespace(api_key="qk_flag", no_prompt=False)
-    result = auth.resolve_cli(FAKE_CATALOG, args)
-    assert result.api_key == "qk_flag"
-    assert result.source == "flag"
-    assert calls == []
+def test_an_unbound_env_key_is_ignored_with_one_warning(monkeypatch, capsys):
+    bind_env(monkeypatch, key="qk_secret_env_key", registry=None)
+    credentials.store(DNS, "qk_stored")
+    assert auth.resolve_api(catalog()) == ("qk_stored", "keyring")
+    assert auth.resolve_cli(catalog(), cli_args()) == ("qk_stored", "keyring")
+    err = capsys.readouterr().err
+    assert err.count("WARNING: ignoring QUILT_API_KEY") == 1
+    assert "QUILT_REGISTRY_URL is not set" in err
+    assert "qk_secret_env_key" not in err
 
 
-def test_cli_env_does_not_call_the_store_even_when_get_raises(monkeypatch) -> None:
-    monkeypatch.setenv("QUILTX_API_KEY", "qk_env")
-    calls = _raising_get(monkeypatch, OSError("store should not be called"))
-    args = SimpleNamespace(api_key=None, no_prompt=False)
-    result = auth.resolve_cli(FAKE_CATALOG, args)
-    assert result.api_key == "qk_env"
-    assert result.source == "env"
-    assert calls == []
-
-
-def test_api_kwarg_does_not_call_the_store_even_when_get_raises(monkeypatch) -> None:
-    _clear_env(monkeypatch)
-    from keyring.errors import KeyringLocked
-
-    calls = _raising_get(monkeypatch, KeyringLocked("store should not be called"))
-    result = auth.resolve_api(FAKE_CATALOG, api_key="qk_kw")
-    assert result.api_key == "qk_kw"
-    assert result.source == "flag"
-    assert calls == []
-
-
-def test_api_env_does_not_call_the_store_even_when_get_raises(monkeypatch) -> None:
-    monkeypatch.setenv("QUILTX_API_KEY", "qk_api_env")
-    from keyring.errors import NoKeyringError
-
-    calls = _raising_get(monkeypatch, NoKeyringError("store should not be called"))
-    result = auth.resolve_api(FAKE_CATALOG)
-    assert result.api_key == "qk_api_env"
-    assert result.source == "env"
-    assert calls == []
-
-
-def test_cli_flag_succeeds_when_stdin_is_closed(monkeypatch) -> None:
-    _clear_env(monkeypatch)
-    closed = __import__("io").StringIO()
-    closed.close()
-    monkeypatch.setattr("sys.stdin", closed)
-    # A store error would also fire if we read eagerly; keep get clean
-    # so a regression is clearly an isatty failure.
-    args = SimpleNamespace(api_key="qk_flag", no_prompt=False)
-    result = auth.resolve_cli(FAKE_CATALOG, args)
-    assert result.api_key == "qk_flag"
-    assert result.source == "flag"
-
-
-def test_cli_flag_succeeds_when_stdin_is_none(monkeypatch) -> None:
-    _clear_env(monkeypatch)
-    monkeypatch.setattr("sys.stdin", None)
-    args = SimpleNamespace(api_key="qk_flag", no_prompt=False)
-    result = auth.resolve_cli(FAKE_CATALOG, args)
-    assert result.api_key == "qk_flag"
-    assert result.source == "flag"
-
-
-def test_api_kwarg_non_string_passes_through(monkeypatch) -> None:
-    """A truthy non-string api_key= is returned as-is, as the old wrapper did."""
-    _clear_env(monkeypatch)
-    calls = _raising_get(monkeypatch, ValueError("store should not be called"))
-    result = auth.resolve_api(FAKE_CATALOG, api_key=b"qk_bytes")  # type: ignore[arg-type]
-    assert result.api_key == b"qk_bytes"
-    assert result.source == "flag"
-    assert calls == []
-    result = auth.resolve_api(FAKE_CATALOG, api_key=1)  # type: ignore[arg-type]
-    assert result.api_key == 1
-    assert result.source == "flag"
-    assert calls == []
-
-
-def test_stored_null_api_key_falls_through(monkeypatch) -> None:
-    """A stored api_key of null is a miss, not (None, "keyring")."""
-    _clear_env(monkeypatch)
-    monkeypatch.setattr(credentials, "get", lambda dns: {"api_key": None})
-    args = SimpleNamespace(api_key=None, no_prompt=True)
+def test_a_key_bound_to_another_registry_is_ignored(monkeypatch, capsys):
+    bind_env(monkeypatch, key="qk_secret_env_key", registry="https://other.example.com")
     with pytest.raises(auth.CredentialError, match="No API key available"):
-        auth.resolve_cli(FAKE_CATALOG, args)
-    with pytest.raises(auth.CredentialError, match="No API key available"):
-        auth.resolve_api(FAKE_CATALOG)
+        auth.resolve_api(catalog())
+    err = capsys.readouterr().err
+    assert "https://other.example.com" in err and REGISTRY in err
+    assert "qk_secret_env_key" not in err
 
 
-# ---------------------------------------------------------------------------
-# Wrapper parity against the 8723678 resolve.py
-# ---------------------------------------------------------------------------
-
-
-def _wrapper_outcome(fn, *args, **kwargs):
-    try:
-        got = fn(*args, **kwargs)
-        return ("ok", got)
-    except Exception as exc:  # type and message are the contract
-        return ("error", type(exc), str(exc))
-
-
-@pytest.mark.parametrize("mode", ["cli", "api"])
-@pytest.mark.parametrize("flag", [None, "", "qk_flag", b"qk_flag", 1])
-@pytest.mark.parametrize("env", [None, "", " ", "qk_env"])
 @pytest.mark.parametrize(
-    "store",
+    "binding",
+    [f"{REGISTRY}/", f"{REGISTRY}/some/path", f"{REGISTRY}:443", REGISTRY.upper()],
+)
+def test_the_binding_compares_origins(monkeypatch, binding):
+    bind_env(monkeypatch, registry=binding)
+    assert auth.resolve_api(catalog()) == ("qk_env", "env")
+
+
+@pytest.mark.parametrize(
+    "binding",
     [
-        "missing",
-        "present",
-        "empty_string",
-        "null",
-        "nonstring",
-        "ValueError",
-        "OSError",
-        "KeyringLocked",
-        "NoKeyringError",
-        "TypeError",
+        "nightly-registry.quilttest.com",
+        "http://nightly-registry.quilttest.com",
+        "https://",
     ],
 )
-@pytest.mark.parametrize("tty", [True, False])
-@pytest.mark.parametrize("no_prompt", [False, True])
-@pytest.mark.parametrize("skip_keyring", [False, True])
-def test_resolve_wrappers_match_the_8723678_oracle(
-    monkeypatch,
-    mode: str,
-    flag: object,
-    env: str | None,
-    store: str,
-    tty: bool,
-    no_prompt: bool,
-    skip_keyring: bool,
-) -> None:
-    from io import StringIO
+def test_a_malformed_binding_is_an_input_error(monkeypatch, binding):
+    bind_env(monkeypatch, registry=binding)
+    with pytest.raises(auth.CredentialError, match="QUILT_REGISTRY_URL"):
+        auth.resolve_api(catalog())
 
-    from keyring.errors import KeyringLocked, NoKeyringError
-    from quiltx.tools.catalog import login as login_tool
 
-    from tests import oracle_resolve_wrapper as old
+def test_a_failed_discovery_is_a_credential_error(monkeypatch):
+    def no_registry(*_args, **_kwargs):
+        raise errors.RegistryUnreachable("could not reach config.json")
 
-    # The one documented difference: a stored api_key of null now falls
-    # through instead of returning (None, "keyring").
-    if store == "null" and not flag and not env and not skip_keyring:
-        pytest.skip("stored api_key: null fall-through is a documented change")
+    monkeypatch.setattr("quiltx.auth.registry.resolve_registry_url", no_registry)
+    bind_env(monkeypatch)
+    with pytest.raises(auth.CredentialError, match="could not reach config.json"):
+        auth.resolve_api(catalog(registry=None))
 
-    _clear_env(monkeypatch)
-    if env is not None:
-        monkeypatch.setenv("QUILTX_API_KEY", env)
 
-    store_payloads = {
-        "missing": None,
-        "present": {"api_key": "qk_stored"},
-        "empty_string": {"api_key": ""},
-        "null": {"api_key": None},
-        "nonstring": {"api_key": 123},
-    }
-    store_errors = {
-        "ValueError": ValueError("bad store"),
-        "OSError": OSError("io"),
-        "KeyringLocked": KeyringLocked("locked"),
-        "NoKeyringError": NoKeyringError("none"),
-        "TypeError": TypeError("non-string key"),
-    }
+def test_a_blank_binding_counts_as_unset(monkeypatch, capsys):
+    bind_env(monkeypatch, registry="   ")
+    with pytest.raises(auth.CredentialError, match="No API key available"):
+        auth.resolve_api(catalog())
+    assert "QUILT_REGISTRY_URL is not set" in capsys.readouterr().err
 
-    def install_get() -> list[str]:
-        calls: list[str] = []
 
-        def get(dns: str):
-            calls.append(dns)
-            if store in store_errors:
-                raise store_errors[store]
-            return store_payloads[store]
-
-        monkeypatch.setattr(credentials, "get", get)
-        return calls
-
-    class _Stdin:
-        def isatty(self) -> bool:
-            return tty
-
-    monkeypatch.setattr("sys.stdin", _Stdin())
-    monkeypatch.setattr(
-        login_tool,
-        "mint_api_key",
-        lambda *a, **k: login_tool.MintedApiKey(
-            secret="qk_minted", name="minted", expires_at=None
-        ),
+def test_the_binding_is_checked_against_the_discovered_registry(
+    monkeypatch, fake_registry
+):
+    # config.json names the fake server itself as the registry.
+    bind_env(monkeypatch, registry=fake_registry.url + "/")
+    local = Catalog(
+        catalog_name=fake_registry.url.removeprefix("http://"),
+        catalog_url=fake_registry.url,
+        source="flag",
+        insecure=True,
     )
-    monkeypatch.setattr(login_tool, "print_stored_message", lambda *a, **k: None)
+    assert auth.resolve_api(local) == ("qk_env", "env")
+    assert [r["path"] for r in fake_registry.requests] == ["/config.json"]
 
-    args = SimpleNamespace(api_key=flag, no_prompt=no_prompt)
 
-    new_calls = install_get()
-    if mode == "cli":
-        new_out = _wrapper_outcome(
-            auth.resolve_cli, FAKE_CATALOG, args, skip_keyring=skip_keyring
-        )
-    else:
-        new_out = _wrapper_outcome(
-            auth.resolve_api,
-            FAKE_CATALOG,
-            api_key=flag,
-            skip_keyring=skip_keyring,
-        )
-    new_count = list(new_calls)
-
-    old_calls = install_get()
-    if mode == "cli":
-        old_out = _wrapper_outcome(
-            old.resolve_cli, FAKE_CATALOG, args, skip_keyring=skip_keyring
-        )
-    else:
-        old_out = _wrapper_outcome(
-            old.resolve_api,
-            FAKE_CATALOG,
-            api_key=flag,
-            skip_keyring=skip_keyring,
-        )
-    old_count = list(old_calls)
-
-    assert new_out == old_out, (mode, flag, env, store, tty, no_prompt, skip_keyring)
-    assert new_count == old_count, (
-        mode,
-        flag,
-        env,
-        store,
-        tty,
-        no_prompt,
-        skip_keyring,
-        new_count,
-        old_count,
+def test_an_explicit_key_does_not_discover_the_registry(monkeypatch, fake_registry):
+    bind_env(monkeypatch, registry=fake_registry.url)
+    local = Catalog(
+        catalog_name=fake_registry.url.removeprefix("http://"),
+        catalog_url=fake_registry.url,
+        source="flag",
+        insecure=True,
     )
+    assert auth.resolve_api(local, api_key="qk_kw") == ("qk_kw", "flag")
+    assert fake_registry.requests == []
 
 
-def test_cli_flag_matches_oracle_with_closed_or_none_stdin(monkeypatch) -> None:
-    from io import StringIO
+def test_quiltx_api_key_is_no_longer_read(monkeypatch, capsys):
+    monkeypatch.setenv("QUILTX_API_KEY", "qk_old")
+    with pytest.raises(auth.CredentialError, match="No API key available"):
+        auth.resolve_api(catalog())
+    err = capsys.readouterr().err
+    assert "ignoring QUILTX_API_KEY" in err and "QUILT_REGISTRY_URL" in err
+    assert "qk_old" not in err
 
-    from tests import oracle_resolve_wrapper as old
 
-    _clear_env(monkeypatch)
-    args = SimpleNamespace(api_key="qk_flag", no_prompt=False)
-    closed = StringIO()
-    closed.close()
-    for stdin in (closed, None):
-        monkeypatch.setattr("sys.stdin", stdin)
-        calls: list[str] = []
+def test_both_env_warnings_are_printed_once_each(monkeypatch, capsys):
+    monkeypatch.setenv("QUILT_API_KEY", "qk_secret_env_key")
+    monkeypatch.setenv("QUILTX_API_KEY", "qk_old")
+    credentials.store(DNS, "qk_stored")
+    for _ in range(2):
+        assert auth.resolve_api(catalog()) == ("qk_stored", "keyring")
+    monkeypatch.delenv("QUILT_API_KEY")
+    auth.resolve_api(catalog())
+    err = capsys.readouterr().err
+    assert err.count("ignoring QUILT_API_KEY") == 1
+    assert err.count("ignoring QUILTX_API_KEY") == 1
 
-        def get(dns: str, calls=calls):
-            calls.append(dns)
-            raise ValueError("store should not be called")
 
-        monkeypatch.setattr(credentials, "get", get)
-        new_out = _wrapper_outcome(auth.resolve_cli, FAKE_CATALOG, args)
-        old_out = _wrapper_outcome(old.resolve_cli, FAKE_CATALOG, args)
-        assert new_out == old_out
-        assert new_out == ("ok", auth.ResolvedCredentials("qk_flag", "flag"))
-        assert calls == []
+@pytest.mark.parametrize(
+    ("bound", "stored", "label"),
+    [
+        (True, True, "env"),
+        (True, False, "env"),
+        (False, True, "keyring (QUILT_API_KEY ignored: QUILT_REGISTRY_URL not set)"),
+        (False, False, "none (QUILT_API_KEY ignored: QUILT_REGISTRY_URL not set)"),
+    ],
+)
+def test_the_verbose_label_does_not_call_an_unbound_env_key_env(
+    monkeypatch, bound, stored, label
+):
+    from quiltx.stack import _probe_auth_source
+
+    bind_env(monkeypatch, registry=REGISTRY if bound else None)
+    if stored:
+        credentials.store(DNS, "qk_stored")
+    assert _probe_auth_source(catalog(), cli_args()) == label
+
+
+@pytest.mark.parametrize(
+    "api_key,no_prompt,expected",
+    [(None, False, "auth-flow"), (None, True, "env"), ("qk_flag", False, "flag")],
+)
+def test_the_verbose_label_follows_the_order_on_a_terminal(
+    monkeypatch, api_key, no_prompt, expected
+):
+    from quiltx.stack import _probe_auth_source
+
+    bind_env(monkeypatch)
+    corrupt_store()
+    with patch("sys.stdin.isatty", return_value=True):
+        assert _probe_auth_source(catalog(), cli_args(api_key, no_prompt)) == expected

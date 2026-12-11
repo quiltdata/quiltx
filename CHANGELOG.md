@@ -10,9 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Catalog sign-in and API-key storage use `quilt-auth`, preserving existing credentials and adding registry-bound `QUILT_API_KEY` in place of `QUILTX_API_KEY`. Automatic selection validates before replacing a saved key, keeps the selected identity after a command starts, and reads lower-priority sources only when needed ([#165](https://github.com/quiltdata/quiltx/pull/165))
+- Store writes use `credentials.json.lock`; `QUILT_AUTH_DIR` relocates the store and must be absolute. Registry discovery requires `registryUrl`, HTTP requires opted-in literal loopback, and responses over 4 MiB are rejected ([#165](https://github.com/quiltdata/quiltx/pull/165))
 - Building quiltx from source (the sdist, or a checkout) now needs Rust 1.99 or newer, the same as the rest of the Quilt Rust code. The `quiltx-core` crate uses the 2024 edition, and a checkout pins Rust 1.100.0 in `rust-toolchain.toml`, which CI and the release wheels build with
-- Under the hood, `quiltx-core` takes catalog-name normalization and credential-location rules from the `quilt-auth` crate in quilt-rs, which quilt-rs shares, instead of carrying its own copy. Behavior, the wheel and the parity tests are unchanged. A source build fetches that crate from GitHub
-- The `quiltx-core` Rust crate has a `python` cargo feature, on by default, that holds PyO3 and the modules that still call into Python (`registry`, `resolve`, `session`, `store`). With `default-features = false` a Rust consumer gets only `dns` and `paths`, with no PyO3 in the build. The wheel and the `quiltx._core` module are unchanged
+
+### Removed
+
+- `quiltx.quilt_auth` (`quiltx.auth.registry`) no longer has the refresh-token functions `acquire_refresh_token`, `exchange_refresh_token_for_access_token` and `bootstrap_api_key_from_refresh_token`, and `CatalogCredentialsError` is replaced by the typed errors in `quiltx.auth.errors` ([#165](https://github.com/quiltdata/quiltx/pull/165))
 
 ## [0.25.0] - 2026-11-13
 

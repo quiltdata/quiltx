@@ -4,14 +4,14 @@ Three paths (in priority order):
 
 1. ``--api-key qk_...`` — paste an existing key; validated, then stored.
 2. ``--username`` with a password from ``--password``, ``--password-stdin``,
-   ``QUILTX_PASSWORD``, or an interactive prompt — POST to ``/api/login``, then
-   exchange refresh_token → access_token → GraphQL ``apiKeyCreate``. SSO-only
-   catalogs reject this path at ``/api/login``.
+   ``QUILTX_PASSWORD``, or an interactive prompt — POST to ``/api/login`` for
+   an access token, then GraphQL ``apiKeyCreate``. SSO-only catalogs reject
+   this path at ``/api/login``.
 3. **Default** (interactive TTY, no ``--username``/``--api-key``,
    ``--no-browser`` not set): browser flow. Open ``<registry>/login`` in
    the user's browser, prompt them to paste back the code shown on that
-   page (the refresh_token), then mint the API key. Works with any auth
-   backend the catalog supports — including SSO.
+   page, redeem it for an access token, then mint the API key. Works with
+   any auth backend the catalog supports — including SSO.
 
 Keys are stored by default. ``--no-store`` skips all credential persistence and
 prints the key to stdout for use by automation.
@@ -27,9 +27,11 @@ import socket
 import sys
 
 from dataclasses import dataclass
+from typing import Callable
 
 from quiltx.auth import registry as quilt_auth
 from quiltx.auth import store as credentials
+from quiltx.auth.errors import CredentialStoreError, CredentialsRejected, InvalidInput
 from quiltx.cli_common import add_catalog_args
 from quiltx.identity import build_catalog_url, normalize_dns
 
@@ -38,20 +40,6 @@ def _default_key_name() -> str:
     host = socket.gethostname().split(".", 1)[0] or "host"
     today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d")
     return f"quiltx-{host}-{today}"
-
-
-def _parse_expires_at(value: object) -> int | None:
-    """Parse an ISO-8601 ``expiresAt`` string from the catalog into epoch seconds."""
-    if not isinstance(value, str) or not value:
-        return None
-    cleaned = value.replace("Z", "+00:00") if value.endswith("Z") else value
-    try:
-        dt = _dt.datetime.fromisoformat(cleaned)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=_dt.timezone.utc)
-    return int(dt.timestamp())
 
 
 @dataclass(frozen=True)
@@ -80,7 +68,14 @@ def build_parser() -> argparse.ArgumentParser:
             "key directly. Use --no-store for ephemeral automation."
         ),
     )
-    add_catalog_args(parser, auth_required=True)
+    add_catalog_args(
+        parser,
+        auth_required=True,
+        api_key_help=(
+            "An existing catalog API key (qk_...) to validate and store. "
+            "QUILT_API_KEY is not read."
+        ),
+    )
     parser.add_argument(
         "--username",
         help="Catalog admin username for U/P -> API-key bootstrap.",
@@ -102,8 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-store",
         action="store_true",
         help=(
-            "Do not persist the API key; print only the key to stdout for "
-            "capture as QUILTX_API_KEY."
+            "Do not persist the API key; print only the key to stdout, for use "
+            "as QUILT_API_KEY together with QUILT_REGISTRY_URL."
         ),
     )
     parser.add_argument(
@@ -137,26 +132,28 @@ def _bootstrap_from_browser(
     *,
     name: str,
     expires_in_days: int,
+    insecure: bool,
 ) -> dict[str, object]:
     """Browser-based login: open <registry>/login, prompt for paste-back code."""
-    login_url = quilt_auth.browser_login_url(catalog_url)
+    login_url = quilt_auth.browser_login_url(catalog_url, insecure=insecure)
     print(f"Opening {login_url} in your browser...")
     if not quilt_auth.open_browser(login_url):
         print(f"Could not open browser automatically. Please visit: {login_url}")
     print()
     try:
-        refresh_token = input("Paste the code from the page here: ").strip()
+        code = input("Paste the code from the page here: ").strip()
     except (KeyboardInterrupt, EOFError):
         print("\nAborted.", file=sys.stderr)
         raise LoginError(f"Authentication aborted for {dns}.")
-    if not refresh_token:
+    if not code:
         raise LoginError("No code provided.")
     try:
-        return quilt_auth.bootstrap_api_key_from_refresh_token(
+        return quilt_auth.bootstrap_api_key_from_code(
             catalog_url,
-            refresh_token=refresh_token,
+            code=code,
             name=name,
             expires_in_days=expires_in_days,
+            insecure=insecure,
         )
     except quilt_auth.CatalogAuthError as exc:
         raise LoginError(f"Catalog rejected the code from {dns}: {exc}") from exc
@@ -169,6 +166,7 @@ def _bootstrap_from_credentials(
     password: str,
     name: str,
     expires_in_days: int,
+    insecure: bool,
 ) -> dict[str, object]:
     try:
         return quilt_auth.bootstrap_api_key(
@@ -177,11 +175,12 @@ def _bootstrap_from_credentials(
             password=password,
             name=name,
             expires_in_days=expires_in_days,
+            insecure=insecure,
         )
     except quilt_auth.CatalogAuthError as exc:
-        # SSO-only catalogs reject /api/login; the catalog's body is in str(exc).
+        # SSO-only catalogs reject /api/login with a 401.
         message = str(exc)
-        if "sso" in message.lower() or "401" in message:
+        if isinstance(exc, CredentialsRejected) or "sso" in message.lower():
             message = (
                 f"{message}\nIf this catalog uses SSO, rerun without "
                 "--no-browser to use the browser auth flow."
@@ -200,8 +199,12 @@ def mint_api_key(
     key_name: str | None = None,
     expires_in_days: int = 365,
     store: bool = True,
+    insecure: bool = False,
+    validate: Callable[[str], object] | None = None,
 ) -> MintedApiKey:
     """Mint a catalog API key and optionally store it."""
+    if not 1 <= expires_in_days <= 365:
+        raise LoginUsageError("--expires-in-days must be between 1 and 365.")
     interactive = not no_prompt and sys.stdin.isatty()
     name = key_name or _default_key_name()
 
@@ -224,6 +227,7 @@ def mint_api_key(
             password=resolved_password,
             name=name,
             expires_in_days=expires_in_days,
+            insecure=insecure,
         )
     elif interactive and not no_browser:
         result = _bootstrap_from_browser(
@@ -231,6 +235,7 @@ def mint_api_key(
             dns,
             name=name,
             expires_in_days=expires_in_days,
+            insecure=insecure,
         )
     else:
         if not interactive:
@@ -258,13 +263,33 @@ def mint_api_key(
             password=prompted_password,
             name=name,
             expires_in_days=expires_in_days,
+            insecure=insecure,
         )
 
     secret = str(result["secret"])
-    expires_at = _parse_expires_at(result.get("expires_at"))
+    expiry = result.get("expires_at")
+    raw_expiry = expiry if isinstance(expiry, str) else None
+    if validate is not None:
+        try:
+            validate(secret)
+        except Exception:
+            print(
+                f"Minted API key '{name}' for {dns} but could not use it. "
+                "Revoke it in the catalog.",
+                file=sys.stderr,
+            )
+            raise
     if store:
-        credentials.store(dns, secret, name=name, expires_at=expires_at)
-    return MintedApiKey(secret=secret, name=name, expires_at=expires_at)
+        try:
+            credentials.store(dns, secret, name=name, expires_at=raw_expiry)
+        except (CredentialStoreError, InvalidInput) as exc:
+            raise LoginError(
+                f"Minted API key '{name}' for {dns} but could not store it: {exc} "
+                "Revoke it in the catalog."
+            ) from exc
+    return MintedApiKey(
+        secret=secret, name=name, expires_at=credentials.expiry_epoch(raw_expiry)
+    )
 
 
 def print_stored_message(minted: MintedApiKey, dns: str) -> None:
@@ -351,7 +376,9 @@ def main(argv: list[str] | None = None) -> int:
             print("Error: API key must start with the 'qk_' prefix.", file=sys.stderr)
             return 1
         try:
-            quilt_auth.validate_api_key(catalog_url, args.api_key)
+            quilt_auth.validate_api_key(
+                catalog_url, args.api_key, insecure=args.insecure
+            )
         except quilt_auth.CatalogAuthError as exc:
             print(
                 f"Error: pasted API key was rejected by {dns}: {exc}", file=sys.stderr
@@ -361,7 +388,11 @@ def main(argv: list[str] | None = None) -> int:
             print(args.api_key)
             print(f"Validated API key for {dns}; not stored.", file=sys.stderr)
         else:
-            credentials.store(dns, args.api_key, name=None, expires_at=None)
+            try:
+                credentials.store(dns, args.api_key, name=None, expires_at=None)
+            except CredentialStoreError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
             print(f"Stored API key for {dns}.")
         return 0
 
@@ -377,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
             key_name=args.key_name,
             expires_in_days=args.expires_in_days,
             store=not args.no_store,
+            insecure=args.insecure,
         )
     except LoginError as exc:
         print(f"Error: {exc}", file=sys.stderr)

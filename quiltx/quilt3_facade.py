@@ -11,9 +11,10 @@ Implementation note: every function uses a local ``import quilt3`` so that
 test monkeypatches that replace ``sys.modules["quilt3"]`` take effect
 correctly, matching the pattern used before this facade existed.
 
-Registry selection uses quilt3's supported context-local resolver API. API
-keys are passed to quilt3 with the resolved registry URL explicitly, so no
-process-wide monkey-patch or quiltx-side synchronization is required.
+quilt3 serves the admin API only. Registry selection uses quilt3's supported
+context-local resolver API, and API keys are passed to quilt3 with the
+discovered registry URL explicitly, so no process-wide monkey-patch or
+quiltx-side synchronization is required.
 """
 
 from __future__ import annotations
@@ -21,35 +22,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-# Cache of catalog_url -> registry_url, populated lazily from
-# <catalog>/config.json. Catalog and registry hosts may differ, and repeated
-# auth/admin calls should not refetch config.json.
-_REGISTRY_URL_CACHE: dict[str, str] = {}
 
-
-def _resolve_registry_for_active_catalog(catalog_url: str) -> str:
-    """Map *catalog_url* to its registry URL via config.json (cached).
-
-    Catalog DNS typically serves only the SPA; the registry API lives at
-    a separate host advertised by ``<catalog>/config.json``. If lookup
-    fails (e.g. localhost dev stack with no config.json or no
-    registryUrl), fall back to the catalog URL itself.
-    """
-    cached = _REGISTRY_URL_CACHE.get(catalog_url)
-    if cached is not None:
-        return cached
-    from quiltx.auth.registry import CatalogAuthError, resolve_registry_url
-
-    try:
-        resolved = resolve_registry_url(catalog_url)
-    except CatalogAuthError:
-        resolved = catalog_url.rstrip("/")
-    _REGISTRY_URL_CACHE[catalog_url] = resolved
-    return resolved
-
-
-def bind_active_catalog(catalog_url: str):
-    """Bind the catalog's registry URL through quilt3's supported API.
+def bind_active_catalog(registry_url: str):
+    """Bind *registry_url* through quilt3's supported API.
 
     Use ``Catalog`` as a context manager so the binding is cleaned up
     automatically. Direct callers are responsible for calling
@@ -57,7 +32,6 @@ def bind_active_catalog(catalog_url: str):
     """
     from quilt3.session import set_registry_url_resolver
 
-    registry_url = _resolve_registry_for_active_catalog(catalog_url)
     return set_registry_url_resolver(lambda: registry_url)
 
 
@@ -83,15 +57,14 @@ def current_global_config() -> Mapping | None:
     return quilt3.config()
 
 
-def login_with_api_key(api_key: str, catalog_url: str) -> None:
-    """Bind *api_key* to the registry advertised by *catalog_url*.
+def login_with_api_key(api_key: str, registry_url: str) -> None:
+    """Bind *api_key* to *registry_url* for quilt3's admin calls.
 
-    Calls quilt3 with an explicit registry URL. Nothing is written to disk;
-    quilt3 keeps the key in its per-registry in-memory key registry.
+    Nothing is written to disk; quilt3 keeps the key in its per-registry
+    in-memory key registry.
     """
     from quilt3.session import login_with_api_key as _login_with_api_key
 
-    registry_url = _resolve_registry_for_active_catalog(catalog_url)
     _login_with_api_key(api_key, registry_url=registry_url)
 
 
@@ -134,25 +107,12 @@ def make_bucket(bucket_uri: str) -> object:
     return quilt3.Bucket(bucket_uri)
 
 
-# Registry-issued credentials live in quiltx.auth.session; re-exported so the
-# quilt3 boundary (and every caller of it) stays in one place.
-from quiltx.auth.session import (  # noqa: E402
-    QUILT_CREDENTIALS_METHOD,
-    CatalogCredentialsError,
-    catalog_botocore_session,
-    catalog_sts_account_id,
-)
-
 __all__ = [
     "AdminClients",
-    "CatalogCredentialsError",
-    "QUILT_CREDENTIALS_METHOD",
     "admin_graphql",
     "admin_graphql_client",
     "admin_modules",
     "bind_active_catalog",
-    "catalog_botocore_session",
-    "catalog_sts_account_id",
     "current_global_config",
     "login_with_api_key",
     "make_bucket",

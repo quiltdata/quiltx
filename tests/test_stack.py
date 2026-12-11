@@ -78,15 +78,34 @@ def test_resolve_catalog_context_env_var(tmp_path, monkeypatch) -> None:
     assert ctx.source == "env"
 
 
-def test_resolve_catalog_context_insecure_localhost() -> None:
-    ctx = stack.resolve_catalog_context("localhost", insecure=True)
-    assert ctx.catalog_name == "localhost"
-    assert ctx.catalog_url == "http://localhost"
+def test_resolve_catalog_context_insecure_loopback() -> None:
+    ctx = stack.resolve_catalog_context("http://127.0.0.1:3000", insecure=True)
+    assert ctx.catalog_name == "127.0.0.1:3000"
+    assert ctx.catalog_url == "http://127.0.0.1:3000"
 
 
-def test_resolve_catalog_context_insecure_rejects_non_localhost() -> None:
-    with pytest.raises(ValueError, match="--insecure is only supported for localhost"):
-        stack.resolve_catalog_context("example.com", insecure=True)
+def test_insecure_is_refused_for_a_default_catalog_off_loopback(monkeypatch) -> None:
+    monkeypatch.setattr(stack, "_lookup_default_dns", lambda: "prod.example.com")
+    with pytest.raises(ValueError, match="only for a literal loopback"):
+        stack.resolve_catalog_context(insecure=True)
+
+
+@pytest.mark.parametrize(
+    "identity, folder",
+    [
+        ("example.com", "example.com"),
+        ("example.com:8443", "example.com_8443"),
+        ("[::1]:3000", "__1_3000"),
+    ],
+)
+def test_the_stack_cache_folder_is_a_portable_name(identity, folder) -> None:
+    assert stack._stack_payload_path(identity).parent.name == folder
+
+
+@pytest.mark.parametrize("catalog", ["example.com", "localhost"])
+def test_resolve_catalog_context_insecure_rejects_anything_else(catalog) -> None:
+    with pytest.raises(ValueError, match="only for a literal loopback.*127.0.0.1"):
+        stack.resolve_catalog_context(catalog, insecure=True)
 
 
 def test_resolve_catalog_context_raises_without_config(tmp_path, monkeypatch) -> None:
@@ -101,9 +120,8 @@ def test_resolve_catalog_context_raises_without_config(tmp_path, monkeypatch) ->
         stack.resolve_catalog_context()
 
 
-def test_catalog_command_retries_after_auth_failure(monkeypatch) -> None:
+def test_catalog_command_does_not_repeat_after_auth_failure(monkeypatch) -> None:
     call_count = 0
-    ensure_auth_call_count = 0
 
     ctx = stack.Catalog(
         catalog_name="example.com",
@@ -115,13 +133,6 @@ def test_catalog_command_retries_after_auth_failure(monkeypatch) -> None:
         stack, "resolve_catalog_context", lambda _catalog=None, **kw: ctx
     )
 
-    # Patch ensure_auth on the instance so we can track calls on retry.
-    def _fake_ensure_auth(args: object = None) -> None:
-        nonlocal ensure_auth_call_count
-        ensure_auth_call_count += 1
-
-    object.__setattr__(ctx, "_ensure_auth_override", _fake_ensure_auth)
-
     @stack.catalog_command
     def guarded(stack_arg: stack.Catalog) -> str:
         nonlocal call_count
@@ -131,18 +142,9 @@ def test_catalog_command_retries_after_auth_failure(monkeypatch) -> None:
             raise Exception("Authentication failed. Check your credentials or API key.")
         return "ok"
 
-    # The ensure_auth on retry is tested in test_catalog_command_active_auth.py;
-    # here we just verify that retry happens (call_count == 2).
-    monkeypatch.setattr(
-        stack.Catalog,
-        "ensure_auth",
-        lambda self, args=None, *, skip_keyring=False: None,
-    )
-
-    result = guarded()
-
-    assert result == "ok"
-    assert call_count == 2
+    with pytest.raises(Exception, match="Authentication failed"):
+        guarded()
+    assert call_count == 1
 
 
 def test_catalog_command_does_not_catch_other_errors(monkeypatch) -> None:

@@ -1,43 +1,66 @@
-"""Catalog DNS identity helpers."""
+"""Catalog identity: the host (and non-default port) that keys a catalog."""
 
 from __future__ import annotations
 
+import ipaddress
+from urllib.parse import urlsplit
+
 from quiltx.auth import _native
+from quiltx.auth.errors import CatalogAuthError
 
-LOCALHOST = "localhost"
+
+def is_loopback(dns: str) -> bool:
+    """True if *dns* is a literal ``127.0.0.0/8`` or ``::1`` address."""
+    host = urlsplit(f"//{dns.strip()}").hostname or ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
-def is_localhost(dns: str) -> bool:
-    """True if *dns* identifies the local machine for --insecure testing."""
-    return dns.strip().lower() == LOCALHOST
+def _insecure_refused(dns: str) -> ValueError:
+    return ValueError(
+        "--insecure is only for a literal loopback address such as "
+        f"127.0.0.1, not {dns}"
+    )
 
 
 def build_catalog_url(dns: str, *, insecure: bool = False) -> str:
-    """Build the canonical https:// (or http:// for insecure localhost) URL."""
-    if insecure and is_localhost(dns):
-        return f"http://{dns}"
-    return f"https://{dns}"
+    """The catalog URL: http:// with ``insecure``, https:// otherwise.
+
+    Raises:
+        ValueError: For ``insecure`` off a literal loopback address.
+    """
+    if not insecure:
+        return f"https://{dns}"
+    if not is_loopback(dns):
+        raise _insecure_refused(dns)
+    return f"http://{dns}"
 
 
 def normalize_dns(value: str, *, insecure: bool = False) -> str:
-    """Normalize a catalog identifier to a bare DNS name.
+    """The identity of the catalog *value* names: a host name or https:// URL.
 
-    Accepts a plain DNS name or an https:// URL and returns the lowercase
-    hostname with no scheme, path, query, or trailing slash. The work is done
-    in Rust (``quiltx._core``); the behaviour, including every error message,
-    is that of the Python implementation it replaced (``tests/oracle.py``).
-
-    Args:
-        value: DNS name or https:// URL for a Quilt catalog.
-        insecure: When True, also accept ``http://localhost`` for local
-            catalog testing. Any other use of http:// or any non-localhost
-            target with insecure=True is still rejected.
-
-    Returns:
-        Lowercase hostname, e.g. ``"customer-acme.quilt.example"``.
+    Returns the lowercase host, with ``:port`` where the port is not the
+    default, e.g. ``"customer-acme.quilt.example"``. ``insecure=True`` also
+    accepts ``http://`` to a literal loopback address, such as
+    ``http://127.0.0.1:3000``, and refuses every other catalog, ``localhost``
+    included.
 
     Raises:
-        ValueError: For http://, custom ports, IP literals, or empty input.
-            (insecure=True relaxes only the http://localhost case.)
+        ValueError: For anything that names no catalog, plain http, or
+            ``insecure`` off a literal loopback address.
     """
-    return _native.normalize_dns(value, bool(insecure))
+    try:
+        identity = _native.catalog_identity(value, insecure=insecure)
+    except UnicodeEncodeError as exc:
+        # A lone surrogate (an undecodable command-line byte) cannot cross into Rust.
+        raise ValueError(
+            "catalog DNS name is not valid text (it contains bytes that are not UTF-8)"
+        ) from exc
+    except CatalogAuthError as exc:
+        # Callers catch ValueError; only InvalidInput is one already.
+        raise ValueError(str(exc)) from exc
+    if insecure and not is_loopback(identity):
+        raise _insecure_refused(identity)
+    return identity

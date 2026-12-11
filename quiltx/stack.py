@@ -42,16 +42,20 @@ class AdminClients:
 class Catalog(CatalogContext):
     # When False, ensure_auth() is a no-op (set by @catalog_command(auth=False) path).
     auth_required: bool = field(default=True)
+    # Plain http to a literal loopback catalog (--insecure); never persisted.
+    insecure: bool = field(default=False)
     _admin: AdminClients | None = field(default=None, init=False, repr=False)
+    _registry_url: str | None = field(default=None, init=False, repr=False)
+    # The resolved API key, and the same key bound to the registry.
+    _resolved_key: str | None = field(default=None, init=False, repr=False)
+    _key_context: Any = field(default=None, init=False, repr=False)
     _region: str | None = field(default=None, init=False, repr=False)
     # API-path API key passed via Catalog.from_dns(api_key=...).
     # Used as the first step of the API resolver ladder; never set on the CLI path.
     _api_key: str | None = field(default=None, init=False, repr=False)
     # quilt3 resolver token returned by bind_active_catalog; reset on __exit__.
     _bind_token: Any = field(default=None, init=False, repr=False)
-    # True after a successful ensure_auth(); short-circuits redundant
-    # lock/login work on every .admin access. Cleared by skip_keyring=True
-    # so the Story 8 retry path always re-runs the resolver and login.
+    # Avoid repeated authentication on each .admin access.
     _authenticated: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> "Catalog":
@@ -116,51 +120,95 @@ class Catalog(CatalogContext):
 
         return boto3.client("cloudformation", region_name=region or self._region)
 
+    @property
+    def registry_url(self) -> str:
+        """The registry this catalog's ``config.json`` names, discovered once."""
+        if self._registry_url is None:
+            from quiltx.auth.registry import resolve_registry_url
+
+            object.__setattr__(
+                self,
+                "_registry_url",
+                resolve_registry_url(self.catalog_url, insecure=self.insecure),
+            )
+        assert self._registry_url is not None
+        return self._registry_url
+
+    def key_context(
+        self,
+        args: Any = None,
+        *,
+        skip_keyring: bool = False,
+        first: Callable[[Any], object] | None = None,
+    ) -> Any:
+        """This catalog's API key, bound to its registry, for credential vending.
+
+        The key comes from ``resolve_cli`` when *args* (the parsed CLI
+        namespace) is given, else ``resolve_api``.
+
+        *first* acquires the operation's first credential with a candidate's
+        context, by default checking that the registry accepts the key; a
+        candidate it fails on is skipped in auto mode.
+        """
+        if self._key_context is not None and not skip_keyring:
+            return self._key_context
+
+        from quiltx.auth import CredentialError, _native, resolve_api, resolve_cli
+
+        acquire_first = first or _native.validate
+        context: Any = None
+
+        def acquire(api_key: str) -> None:
+            nonlocal context
+            candidate = _native.KeyContext(
+                self.registry_url, api_key, insecure=self.insecure
+            )
+            acquire_first(candidate)
+            context = candidate
+
+        try:
+            if args is not None:
+                resolved = resolve_cli(
+                    self, args, skip_keyring=skip_keyring, acquire=acquire
+                )
+            else:
+                resolved = resolve_api(
+                    self,
+                    api_key=self._api_key,
+                    skip_keyring=skip_keyring,
+                    acquire=acquire,
+                )
+        except CredentialError as exc:
+            raise ValueError(str(exc)) from exc
+
+        object.__setattr__(self, "_resolved_key", resolved.api_key)
+        object.__setattr__(self, "_key_context", context)
+        return context
+
     def ensure_auth(self, args: Any = None, *, skip_keyring: bool = False) -> None:
-        """Bind quilt3's in-process session to this catalog.
+        """Bind quilt3's in-process session to this catalog, for admin calls.
 
-        Per spec [05 §5] / [06 §3.1]:
-        1. Resolve a single API key from the resolver ladder.
-        2. Bind the resolved registry through quilt3's supported context API
-           (no config.yml write).
-        3. Bind the API key explicitly to that registry.
-
-        ``skip_keyring`` is set by the retry envelope after an auth failure
-        so the resolver re-prompts instead of replaying the bad keyring entry
-        ([06 §5 step 3]).
+        Per spec [05 §5] / [06 §3.1]: resolve the key (``key_context``), then
+        bind the registry through quilt3's supported context API (no
+        config.yml write) and the key explicitly to that registry.
         """
         if not self.auth_required:
             return
 
         # Idempotency guard: avoid redundant resolver and login calls on
         # repeated .admin accesses (e.g.
-        # acl.fetch_current_state hits .admin five times). The retry path
-        # passes skip_keyring=True, which we treat as a forced re-auth.
+        # acl.fetch_current_state hits .admin five times).
         if self._authenticated and not skip_keyring:
             return
 
-        from quiltx.auth import CredentialError, resolve_api, resolve_cli
         from quiltx.quilt3_facade import bind_active_catalog, login_with_api_key
 
-        if args is not None:
-            try:
-                resolved = resolve_cli(self, args, skip_keyring=skip_keyring)
-            except CredentialError as exc:
-                raise ValueError(str(exc)) from exc
-        else:
-            try:
-                resolved = resolve_api(
-                    self,
-                    api_key=self._api_key,
-                    skip_keyring=skip_keyring,
-                )
-            except CredentialError as exc:
-                raise ValueError(str(exc)) from exc
-
+        self.key_context(args, skip_keyring=skip_keyring)
+        assert self._resolved_key is not None
         if self._bind_token is None:
-            token = bind_active_catalog(self.catalog_url)
+            token = bind_active_catalog(self.registry_url)
             object.__setattr__(self, "_bind_token", token)
-        login_with_api_key(resolved.api_key, self.catalog_url)
+        login_with_api_key(self._resolved_key, self.registry_url)
         object.__setattr__(self, "_authenticated", True)
 
     @classmethod
@@ -179,9 +227,9 @@ class Catalog(CatalogContext):
         the API resolver ladder and is used lazily on the first
         ``ensure_auth()`` call.
 
-        ``insecure=True`` is a localhost-only escape hatch that switches the
-        catalog URL to ``http://localhost`` for testing local catalog builds.
-        Refused for any non-localhost target.
+        ``insecure=True`` allows plain http to a literal loopback catalog,
+        such as ``127.0.0.1:3000``, for testing local catalog builds, and
+        raises ValueError for any other catalog.
         """
         from quiltx.identity import build_catalog_url
 
@@ -190,6 +238,7 @@ class Catalog(CatalogContext):
             catalog_url=build_catalog_url(dns, insecure=insecure),
             source=source,
             auth_required=auth_required,
+            insecure=insecure,
         )
         if api_key is not None:
             object.__setattr__(catalog, "_api_key", api_key)
@@ -202,8 +251,7 @@ T = TypeVar("T")
 def is_auth_error(exc: BaseException) -> bool:
     """Return True if *exc* is the quilt3 sentinel for an auth-rejected call.
 
-    Used to decide whether to bubble up to ``catalog_command``'s re-prompt
-    loop (Story 8 per-catalog re-auth) versus rendering an inline error.
+    Used to distinguish an auth rejection from an operation failure.
 
     Matches:
     - ``Exception("Authentication failed")`` from ``quilt3.session.login``
@@ -247,17 +295,30 @@ def _verbose_active(parsed_args: Any) -> bool:
 def _probe_auth_source(catalog: "Catalog", parsed_args: Any) -> str:
     """Return a short label describing the credential source.
 
-    Pure inspection — never prompts, never writes to keyring.
+    Pure inspection — never prompts, never writes to keyring, never sends a
+    request, so an env key is reported before its binding is checked.
     """
+    from quiltx.auth import resolve
     from quiltx.auth import store as creds_module
+    from quiltx.auth.resolve import API_KEY_ENV, REGISTRY_URL_ENV
 
     if getattr(parsed_args, "api_key", None):
         return "flag"
-    if os.environ.get("QUILTX_API_KEY"):
-        return "env"
-    if creds_module.has_credentials(catalog.catalog_name):
-        return "keyring"
-    return "none"
+    # An env key counts only with a registry binding; whether it names this
+    # catalog's registry is not checked, as that needs a network call.
+    unbound = bool(os.environ.get(API_KEY_ENV)) and not (
+        os.environ.get(REGISTRY_URL_ENV, "").strip()
+    )
+    available = {
+        "auth-flow": lambda: not resolve._no_prompt_active(parsed_args)
+        and resolve._stdin_is_tty(),
+        "env": lambda: bool(os.environ.get(API_KEY_ENV)) and not unbound,
+        "keyring": lambda: creds_module.has_credentials(catalog.catalog_name),
+    }
+    label = next((name for name in resolve.AUTO_ORDER if available[name]()), "none")
+    if unbound:
+        label += f" ({API_KEY_ENV} ignored: {REGISTRY_URL_ENV} not set)"
+    return label
 
 
 def _print_verbose_preflight(
@@ -326,28 +387,9 @@ def catalog_command(
             if _verbose_active(parsed_args):
                 _print_verbose_preflight(catalog, parsed_args, auth, bootstrap)
 
-            def invoke() -> T:
-                if auth:
-                    catalog.ensure_auth(parsed_args)
-                return wrapped(catalog, *args, **kwargs)
-
-            if not auth:
-                return invoke()
-
-            try:
-                return invoke()
-            except Exception as exc:
-                if not is_auth_error(exc):
-                    raise
-                print(
-                    f"Session expired for {catalog.catalog_name}. Re-authenticating...",
-                    file=sys.stderr,
-                )
-                # Per-catalog retry: re-run ensure_auth, skipping the keyring
-                # entry that just failed so the resolver falls through to
-                # prompt / env / flag (spec 06 §5 step 3).
-                catalog.ensure_auth(parsed_args, skip_keyring=True)
-                return wrapped(catalog, *args, **kwargs)
+            if auth:
+                catalog.ensure_auth(parsed_args)
+            return wrapped(catalog, *args, **kwargs)
 
         return wrapper
 
@@ -413,8 +455,7 @@ def resolve_catalog_context(
     3. quiltx default catalog (userconfig, with quilt3.config() bootstrap)
     4. Error
 
-    ``insecure=True`` selects http://localhost transport (rejected by
-    ``normalize_dns`` for any non-localhost target).
+    ``insecure=True`` selects plain http for a literal loopback catalog.
     """
     if catalog:
         return Catalog.from_dns(
@@ -439,11 +480,8 @@ def resolve_catalog_context(
             "No catalog specified and no default configured. "
             "Pass --catalog or run `quiltx catalog default <dns>`."
         )
-
     if insecure:
-        # Sanity: --insecure with the userconfig default is only valid if
-        # that default is localhost. normalize_dns enforces this.
-        normalize_dns(dns, insecure=True)
+        dns = normalize_dns(dns, insecure=True)
 
     return Catalog.from_dns(
         dns, source="default", auth_required=auth_required, insecure=insecure
@@ -659,7 +697,10 @@ def stack_account_id(stack: Mapping[str, Any]) -> str | None:
 
 
 def _stack_payload_path(catalog_name: str) -> Path:
-    return user_data_path("quiltx") / catalog_name / "stack.json"
+    # An identity may carry a port or IPv6 brackets, which Windows refuses in
+    # a path; a plain host maps to itself.
+    folder = catalog_name.replace(":", "_").replace("[", "").replace("]", "")
+    return user_data_path("quiltx") / folder / "stack.json"
 
 
 def build_stack_payload(

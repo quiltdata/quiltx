@@ -1,142 +1,96 @@
-"""Tests for quiltx.identity.normalize_dns."""
+"""Tests for quiltx.identity: the identity a catalog's key is stored under."""
 
 from __future__ import annotations
 
 import pytest
 
-from quiltx.identity import normalize_dns
-
-# ---------------------------------------------------------------------------
-# Acceptance cases from spec table
-# ---------------------------------------------------------------------------
+from quiltx.identity import build_catalog_url, is_loopback, normalize_dns
 
 
-def test_bare_dns_name() -> None:
-    assert normalize_dns("customer-acme.quilt.example") == "customer-acme.quilt.example"
+@pytest.mark.parametrize(
+    "value",
+    [
+        "customer-acme.quilt.example",
+        "https://customer-acme.quilt.example",
+        "https://customer-acme.quilt.example/",
+        "https://customer-acme.quilt.example/some/path?x=1",
+        "HTTPS://Customer-Acme.Quilt.Example",
+        "customer-acme.quilt.example:443",
+    ],
+)
+def test_a_catalog_is_its_lowercase_host(value: str) -> None:
+    assert normalize_dns(value) == "customer-acme.quilt.example"
 
 
-def test_https_url() -> None:
-    assert (
-        normalize_dns("https://customer-acme.quilt.example")
-        == "customer-acme.quilt.example"
-    )
+def test_a_non_default_port_is_part_of_the_identity() -> None:
+    assert normalize_dns("https://quilt.example:8443/") == "quilt.example:8443"
 
 
-def test_https_url_trailing_slash() -> None:
-    assert (
-        normalize_dns("https://customer-acme.quilt.example/")
-        == "customer-acme.quilt.example"
-    )
+def test_plain_http_is_refused_without_insecure() -> None:
+    with pytest.raises(ValueError, match="https"):
+        normalize_dns("http://127.0.0.1:3000")
 
 
-def test_https_url_with_path() -> None:
-    assert (
-        normalize_dns("https://customer-acme.quilt.example/some/path")
-        == "customer-acme.quilt.example"
-    )
+@pytest.mark.parametrize("value", ["", "   ", "https://", "quilt .example"])
+def test_text_naming_no_catalog_is_refused(value: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_dns(value)
 
 
-def test_uppercase_scheme_and_host() -> None:
-    assert (
-        normalize_dns("HTTPS://Customer-Acme.Quilt.Example")
-        == "customer-acme.quilt.example"
-    )
+@pytest.mark.parametrize(
+    "value, identity",
+    [
+        ("http://127.0.0.1:3000", "127.0.0.1:3000"),
+        ("http://127.4.5.6", "127.4.5.6"),
+        ("http://[::1]:8080/", "[::1]:8080"),
+    ],
+)
+def test_insecure_admits_http_to_literal_loopback(value: str, identity: str) -> None:
+    assert normalize_dns(value, insecure=True) == identity
+    assert build_catalog_url(identity, insecure=True) == value.rstrip("/")
 
 
-# ---------------------------------------------------------------------------
-# Rejection cases
-# ---------------------------------------------------------------------------
+def test_insecure_refuses_localhost_naming_the_literal_address() -> None:
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        normalize_dns("http://localhost:3000", insecure=True)
 
 
-def test_rejects_http_url() -> None:
-    with pytest.raises(ValueError, match="http:// is not supported"):
-        normalize_dns("http://customer-acme.quilt.example")
+@pytest.mark.parametrize("value", ["http://10.0.0.5", "http://example.com"])
+def test_insecure_refuses_http_off_loopback(value: str) -> None:
+    with pytest.raises(ValueError, match="127.0.0.0/8"):
+        normalize_dns(value, insecure=True)
 
 
-def test_rejects_custom_port() -> None:
-    with pytest.raises(ValueError, match="Custom ports are not supported"):
-        normalize_dns("host:8443")
+@pytest.mark.parametrize(
+    "value", ["localhost", "localhost:3000", "https://localhost", "example.com"]
+)
+def test_insecure_is_refused_for_any_other_catalog(value: str) -> None:
+    with pytest.raises(ValueError, match="only for a literal loopback.*127.0.0.1"):
+        normalize_dns(value, insecure=True)
 
 
-def test_rejects_custom_port_in_url() -> None:
-    with pytest.raises(ValueError, match="Custom ports are not supported"):
-        normalize_dns("https://customer-acme.quilt.example:8443")
+def test_insecure_accepts_a_bare_loopback_address() -> None:
+    assert normalize_dns("127.0.0.1:3000", insecure=True) == "127.0.0.1:3000"
 
 
-def test_rejects_ipv4_address() -> None:
-    with pytest.raises(ValueError, match="IP-address identifiers are not supported"):
-        normalize_dns("10.0.0.5")
+def test_every_refusal_is_a_value_error(monkeypatch) -> None:
+    from quiltx.auth import _native, errors
+
+    def refuse(*_args, **_kwargs):
+        raise errors.InvalidRegistryEndpoint("not a catalog endpoint")
+
+    monkeypatch.setattr(_native, "catalog_identity", refuse)
+    with pytest.raises(ValueError, match="not a catalog endpoint"):
+        normalize_dns("example.com")
 
 
-def test_rejects_ipv4_in_url() -> None:
-    with pytest.raises(ValueError, match="IP-address identifiers are not supported"):
-        normalize_dns("https://10.0.0.5")
+def test_is_loopback() -> None:
+    assert is_loopback("127.0.0.1:3000") is True
+    assert is_loopback("[::1]") is True
+    assert is_loopback("localhost") is False
+    assert is_loopback("example.com") is False
 
 
-def test_rejects_empty_string() -> None:
-    with pytest.raises(ValueError, match="required"):
-        normalize_dns("")
-
-
-def test_rejects_whitespace_only() -> None:
-    with pytest.raises(ValueError, match="required"):
-        normalize_dns("   ")
-
-
-def test_insecure_accepts_localhost() -> None:
-    assert normalize_dns("localhost", insecure=True) == "localhost"
-
-
-def test_insecure_accepts_http_localhost() -> None:
-    assert normalize_dns("http://localhost", insecure=True) == "localhost"
-
-
-def test_insecure_accepts_http_localhost_trailing_slash() -> None:
-    assert normalize_dns("http://localhost/", insecure=True) == "localhost"
-
-
-def test_insecure_rejects_non_localhost() -> None:
-    with pytest.raises(ValueError, match="--insecure is only supported for localhost"):
-        normalize_dns("example.com", insecure=True)
-
-
-def test_insecure_rejects_http_non_localhost() -> None:
-    with pytest.raises(ValueError, match="http://"):
-        normalize_dns("http://example.com", insecure=True)
-
-
-def test_http_rejected_without_insecure() -> None:
-    with pytest.raises(ValueError, match="http:// is not supported"):
-        normalize_dns("http://localhost")
-
-
-def test_is_localhost() -> None:
-    from quiltx.identity import is_localhost
-
-    assert is_localhost("localhost") is True
-    assert is_localhost("LOCALHOST") is True
-    assert is_localhost(" localhost ") is True
-    assert is_localhost("127.0.0.1") is False
-    assert is_localhost("foo.local") is False
-    assert is_localhost("example.com") is False
-
-
-def test_build_catalog_url_https_default() -> None:
-    from quiltx.identity import build_catalog_url
-
+def test_catalog_url_is_https_unless_insecure() -> None:
     assert build_catalog_url("example.com") == "https://example.com"
-
-
-def test_build_catalog_url_insecure_localhost() -> None:
-    from quiltx.identity import build_catalog_url
-
-    assert build_catalog_url("localhost", insecure=True) == "http://localhost"
-
-
-def test_build_catalog_url_insecure_non_localhost_falls_back_to_https() -> None:
-    """build_catalog_url itself does not validate; normalize_dns enforces the
-    localhost-only rule. Defense-in-depth: even if a caller passes
-    insecure=True for a non-localhost DNS, the URL stays https."""
-    from quiltx.identity import build_catalog_url
-
-    assert build_catalog_url("example.com", insecure=True) == "https://example.com"
+    assert build_catalog_url("127.0.0.1:3000") == "https://127.0.0.1:3000"
