@@ -266,7 +266,7 @@ def mint_api_key(
         except (CredentialStoreError, InvalidInput) as exc:
             raise LoginError(
                 f"Minted API key '{name}' for {dns} but could not store it: {exc} "
-                "Revoke it in the catalog, or rerun with --no-store to print one."
+                "Revoke it in the catalog."
             ) from exc
     return MintedApiKey(
         secret=secret, name=name, expires_at=credentials.expiry_epoch(raw_expiry)
