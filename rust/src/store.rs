@@ -1,6 +1,7 @@
 //! `quilt-auth`'s API-key store and selection ladder for Python. The store is
-//! the one Quilt's own clients use: the directory is `QUILT_AUTH_DIR`, else
-//! quilt3's data home, and keyring entries are under the service `quilt`.
+//! where quiltx has always kept its keys: the directory is `QUILT_AUTH_DIR`,
+//! else `platformdirs.user_data_path("quiltx")`, and keyring entries are under
+//! the service `quiltx`.
 //! Python injects the keyring backend: an object with `get`, `set` and
 //! `delete`, or `None` where no keyring is available.
 
@@ -75,7 +76,7 @@ pub(crate) fn store_dir() -> PyResult<PathBuf> {
     paths::store_dir(Platform::current(), &Inputs::from_env()).map_err(|e| path_err(&e))
 }
 
-/// `platformdirs.user_data_dir("Quilt", "QuiltData")`, ignoring `QUILT_AUTH_DIR`.
+/// `platformdirs.user_data_path("quiltx")`, ignoring `QUILT_AUTH_DIR`.
 #[pyfunction]
 pub(crate) fn user_data_dir() -> PyResult<PathBuf> {
     paths::user_data_dir(Platform::current(), &Inputs::from_env()).map_err(|e| path_err(&e))

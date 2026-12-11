@@ -26,10 +26,9 @@ key, or the only path for SSO-only catalogs — see below). Both DNS names
 (`open.quiltdata.com`) and full URLs (`https://open.quiltdata.com/`) are
 accepted as `--catalog` arguments and normalized to the bare DNS.
 
-Keys go in the store Quilt's own clients share: the OS keyring (service
-`quilt`), or, where there is no keyring, an owner-only `api-keys.json` in
-quilt3's data directory. `QUILT_AUTH_DIR` moves the store. Keys saved by
-earlier quiltx releases are not carried over; sign in again.
+Keys go in the OS keyring (service `quiltx`), or, where there is no keyring, an
+owner-only `credentials.json` in quiltx's data directory. `QUILT_AUTH_DIR` moves
+the store. Keys saved by earlier quiltx releases keep working.
 
 For CI, use `--no-store` to avoid keyring and plaintext-file persistence. The
 command prints only the minted key to stdout, so it can be captured for reuse:

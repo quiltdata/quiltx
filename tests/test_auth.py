@@ -37,7 +37,7 @@ def bind_env(monkeypatch, key: str = "qk_env", registry: str | None = REGISTRY):
 
 def corrupt_store() -> None:
     """Make any read of the store fail, to show when it is read."""
-    path = credentials.store_dir() / "api-keys.json"
+    path = credentials.store_dir() / "credentials.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("not json")
 

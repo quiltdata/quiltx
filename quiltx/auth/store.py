@@ -1,11 +1,11 @@
-"""The API-key store QuiltX shares with Quilt's own clients.
+"""QuiltX's API-key store.
 
 The store itself is quilt-auth's (through ``quiltx._core``): one key per
-catalog identity, in the OS keyring under the service ``quilt``, with
-``api-keys-index.json`` listing those, or in the owner-only fallback file
-``api-keys.json``. Both live in quilt3's data home,
-``platformdirs.user_data_dir("Quilt", "QuiltData")``, or in ``QUILT_AUTH_DIR``
-when that is set. An entry is ``{"api_key", "name", "expires_at"}``, the
+catalog identity, in the OS keyring under the service ``quiltx``, with
+``credentials_index.json`` listing those, or in the owner-only fallback file
+``credentials.json``. Both live where QuiltX has always kept them,
+``platformdirs.user_data_path("quiltx")``, or in ``QUILT_AUTH_DIR`` when that
+is set. Keys saved by earlier releases are read as they are. An entry is ``{"api_key", "name", "expires_at"}``, the
 expiry being the registry's ISO-8601 ``expiresAt``.
 
 This module supplies the keyring backend (the ``keyring`` package) and
@@ -75,7 +75,7 @@ def keyring_backend() -> _Keyring | None:
 
 
 def store_dir() -> Path:
-    """The store's directory: ``QUILT_AUTH_DIR``, else quilt3's data home."""
+    """The store's directory: ``QUILT_AUTH_DIR``, else QuiltX's data directory."""
     return _native.store_dir()
 
 
@@ -87,7 +87,7 @@ def _warn_file_fallback() -> None:
     if not _FILE_FALLBACK_WARNED:
         print(
             "WARNING: No system keyring backend found. API keys will be stored "
-            f"in plain JSON at {store_dir() / 'api-keys.json'} (mode 0600). "
+            f"in plain JSON at {store_dir() / 'credentials.json'} (mode 0600). "
             "Install a keyring backend (e.g. 'secretservice' on Linux) to "
             "suppress this warning.",
             file=sys.stderr,

@@ -50,7 +50,7 @@ def keyring(monkeypatch) -> MemoryKeyring:
     return memory
 
 
-def store_file(name: str = "api-keys.json") -> Path:
+def store_file(name: str = "credentials.json") -> Path:
     return credentials.store_dir() / name
 
 
@@ -62,22 +62,30 @@ def store_file(name: str = "api-keys.json") -> Path:
 def test_quilt_auth_dir_is_the_store(tmp_path, monkeypatch):
     monkeypatch.setenv("QUILT_AUTH_DIR", str(tmp_path))
     credentials.store(DNS, "qk_abc")
-    assert (tmp_path / "api-keys.json").is_file()
+    assert (tmp_path / "credentials.json").is_file()
 
 
 @pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="XDG_DATA_HOME is Linux-only"
 )
-def test_the_old_quiltx_store_is_not_read(tmp_path, monkeypatch):
-    # No migration: a key in the old store is not a key in the new one.
+def test_a_key_saved_by_an_earlier_release_is_read(tmp_path, monkeypatch):
+    # The store is where quiltx has always kept its keys, so a key an earlier
+    # release saved there, with its expiry in Unix seconds, still works.
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     old = tmp_path / "quiltx"
     old.mkdir()
-    (old / "credentials.json").write_text(json.dumps({DNS: {"api_key": "qk_old"}}))
+    (old / "credentials.json").write_text(
+        json.dumps({DNS: {"api_key": "qk_old", "name": "ci", "expires_at": 1798761600}})
+    )
     monkeypatch.delenv("QUILT_AUTH_DIR")
-    assert credentials.store_dir() == tmp_path / "Quilt"
-    assert credentials.get(DNS) is None
-    assert credentials.catalog_list() == []
+    assert credentials.store_dir() == old
+    expected = {
+        "api_key": "qk_old",
+        "name": "ci",
+        "expires_at": "2027-01-01T00:00:00Z",
+    }
+    assert credentials.get(DNS) == expected
+    assert credentials.catalog_list() == [(DNS, expected)]
 
 
 # ---------------------------------------------------------------------------
@@ -177,12 +185,12 @@ def test_public_aliases_match_internal_names():
 
 def test_the_keyring_is_preferred(keyring):
     credentials.store(DNS, "qk_abc", name="laptop")
-    assert json.loads(keyring.entries[("quilt", DNS)]) == {
+    assert json.loads(keyring.entries[("quiltx", DNS)]) == {
         "api_key": "qk_abc",
         "name": "laptop",
         "expires_at": None,
     }
-    assert json.loads(store_file("api-keys-index.json").read_text()) == [DNS]
+    assert json.loads(store_file("credentials_index.json").read_text()) == [DNS]
     assert not store_file().exists() or DNS not in json.loads(store_file().read_text())
     assert credentials.get(DNS)["api_key"] == "qk_abc"
 
@@ -273,7 +281,7 @@ def test_the_keyring_package_adapter(monkeypatch):
     try:
         keyring.set_keyring(Memory())
         credentials.store(DNS, "qk_abc")
-        assert ("quilt", DNS) in Memory.entries
+        assert ("quiltx", DNS) in Memory.entries
         assert credentials.get(DNS)["api_key"] == "qk_abc"
         credentials.delete(DNS)
         assert Memory.entries == {}

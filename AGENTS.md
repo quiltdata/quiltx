@@ -336,7 +336,7 @@ anything itself, so this crate only binds it to Python (`rust/src/`):
   status and final URL. A crate error becomes the `quiltx.auth.errors` class with
   the same code.
 - `store.rs`: the store and its paths (`QUILT_AUTH_DIR`, else
-  `platformdirs.user_data_dir("Quilt", "QuiltData")`), with the `keyring`
+  `platformdirs.user_data_path("quiltx")`), with the `keyring`
   package injected from `quiltx.auth.store` as the keyring backend, and the
   crate's selection ladder.
 - `python.rs`: the extension module, with `core_version()` and `ping()`.

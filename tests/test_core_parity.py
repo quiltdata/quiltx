@@ -1,8 +1,8 @@
 """The compiled core against what it must agree with.
 
-The store's directory must be quilt3's, so the path tests set
+The store's directory must be quiltx's own, so the path tests set
 ``XDG_DATA_HOME`` and ``HOME`` to every combination that changes the answer
-and compare with ``platformdirs.user_data_dir("Quilt", "QuiltData")`` on the
+and compare with ``platformdirs.user_data_path("quiltx")`` on the
 machine running the test, so each CI platform checks its own branch. The last
 section checks that the CLI path refuses to run without the core.
 """
@@ -31,8 +31,8 @@ def outcome(fn: Callable[[], str | Path]) -> Outcome:
         return ("error", type(exc).__name__, str(exc))
 
 
-def quilt3_data_home() -> Outcome:
-    return outcome(lambda: platformdirs.user_data_dir("Quilt", "QuiltData"))
+def quiltx_data_home() -> Outcome:
+    return outcome(lambda: platformdirs.user_data_path("quiltx"))
 
 
 def core_data_home() -> Outcome:
@@ -44,10 +44,10 @@ def core_data_home() -> Outcome:
 # ---------------------------------------------------------------------------
 
 
-def test_the_store_is_in_quilt3s_data_home(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_store_is_in_quiltxs_data_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("QUILT_AUTH_DIR", raising=False)
-    assert core_data_home() == quilt3_data_home()
-    assert _native.store_dir() == Path(platformdirs.user_data_dir("Quilt", "QuiltData"))
+    assert core_data_home() == quiltx_data_home()
+    assert _native.store_dir() == Path(platformdirs.user_data_path("quiltx"))
 
 
 @pytest.mark.parametrize("value", ["", None])
@@ -56,7 +56,7 @@ def test_an_empty_auth_dir_is_unset(monkeypatch: pytest.MonkeyPatch, value) -> N
         monkeypatch.delenv("QUILT_AUTH_DIR", raising=False)
     else:
         monkeypatch.setenv("QUILT_AUTH_DIR", value)
-    assert _native.store_dir() == Path(platformdirs.user_data_dir("Quilt", "QuiltData"))
+    assert _native.store_dir() == Path(platformdirs.user_data_path("quiltx"))
 
 
 def test_quilt_auth_dir_moves_the_store(
@@ -64,7 +64,7 @@ def test_quilt_auth_dir_moves_the_store(
 ) -> None:
     monkeypatch.setenv("QUILT_AUTH_DIR", str(tmp_path))
     assert _native.store_dir() == tmp_path
-    assert core_data_home() == quilt3_data_home()
+    assert core_data_home() == quiltx_data_home()
 
 
 XDG = [
@@ -123,7 +123,7 @@ def test_paths_follow_xdg_and_home(monkeypatch: pytest.MonkeyPatch, xdg, home) -
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
-    assert core_data_home() == quilt3_data_home()
+    assert core_data_home() == quiltx_data_home()
 
 
 @pytest.mark.skipif(not POSIX, reason="needs a POSIX environment")
@@ -132,7 +132,7 @@ def test_paths_without_a_home_use_the_passwd_entry(
 ) -> None:
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     monkeypatch.delenv("HOME", raising=False)
-    assert core_data_home() == quilt3_data_home()
+    assert core_data_home() == quiltx_data_home()
 
 
 # ---------------------------------------------------------------------------
