@@ -103,9 +103,11 @@ include = [
 ]
 
 [tool.uv]
-# Rebuild the editable install when the Rust sources change.
+# Rebuild the editable install when the Rust sources change, or when a local
+# `.cargo/config.toml` patches in a different quilt-auth.
 cache-keys = [
   { file = "pyproject.toml" },
+  { file = ".cargo/config.toml" },
   { file = "rust/Cargo.toml" },
   { file = "rust/Cargo.lock" },
   { file = "rust/**/*.rs" },

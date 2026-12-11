@@ -91,7 +91,6 @@ def test_is_loopback() -> None:
     assert is_loopback("example.com") is False
 
 
-def test_catalog_url_is_https_unless_insecure_loopback() -> None:
+def test_catalog_url_is_https_unless_insecure() -> None:
     assert build_catalog_url("example.com") == "https://example.com"
-    assert build_catalog_url("example.com", insecure=True) == "https://example.com"
     assert build_catalog_url("127.0.0.1:3000") == "https://127.0.0.1:3000"

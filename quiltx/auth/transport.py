@@ -2,9 +2,9 @@
 
 ``quiltx._core`` builds each registry request and parses the answer; this
 module only sends it. Redirects are never followed: a 3xx comes back as the
-answer, with the URL it came from, and the parser refuses it, so a bearer is
-never carried to a second URL. ``SSL_CERT_FILE`` / ``REQUESTS_CA_BUNDLE``
-choose the trusted CAs.
+answer, with the URL it came from and its ``Location``, and the parser
+refuses it, so a bearer is never carried to a second URL. ``SSL_CERT_FILE``
+/ ``REQUESTS_CA_BUNDLE`` choose the trusted CAs.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from typing import Union
 # command, or botocore's refresh.
 TIMEOUT_SECONDS = 60
 
-# (status, final URL, body), or the reason no answer came.
-Outcome = Union[tuple[int, str, bytes], str]
+# (status, final URL, Location header, body), or the reason no answer came.
+Outcome = Union[tuple[int, str, str | None, bytes], str]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -48,11 +48,13 @@ def execute(
     try:
         try:
             with _opener().open(request, timeout=TIMEOUT_SECONDS) as response:
-                return response.status, response.geturl(), response.read()
+                location = response.headers.get("Location")
+                return response.status, response.geturl(), location, response.read()
         except urllib.error.HTTPError as exc:
             # Reading the error body can fail too; the outer handlers catch it.
             with exc:
-                return exc.code, exc.geturl() or url, exc.read()
+                location = exc.headers.get("Location") if exc.headers else None
+                return exc.code, exc.geturl() or url, location, exc.read()
     except urllib.error.URLError as exc:
         return f"could not reach {url}: {exc.reason}"
     except (OSError, http.client.HTTPException) as exc:

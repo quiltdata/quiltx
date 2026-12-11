@@ -18,11 +18,24 @@ def is_loopback(dns: str) -> bool:
         return False
 
 
+def _insecure_refused(dns: str) -> ValueError:
+    return ValueError(
+        "--insecure is only for a literal loopback address such as "
+        f"127.0.0.1, not {dns}"
+    )
+
+
 def build_catalog_url(dns: str, *, insecure: bool = False) -> str:
-    """The catalog URL: http:// only for ``--insecure`` and a loopback address."""
-    if insecure and is_loopback(dns):
-        return f"http://{dns}"
-    return f"https://{dns}"
+    """The catalog URL: http:// with ``insecure``, https:// otherwise.
+
+    Raises:
+        ValueError: For ``insecure`` off a literal loopback address.
+    """
+    if not insecure:
+        return f"https://{dns}"
+    if not is_loopback(dns):
+        raise _insecure_refused(dns)
+    return f"http://{dns}"
 
 
 def normalize_dns(value: str, *, insecure: bool = False) -> str:
@@ -49,8 +62,5 @@ def normalize_dns(value: str, *, insecure: bool = False) -> str:
         # Callers catch ValueError; only InvalidInput is one already.
         raise ValueError(str(exc)) from exc
     if insecure and not is_loopback(identity):
-        raise ValueError(
-            "--insecure is only for a literal loopback address such as "
-            f"127.0.0.1, not {identity}"
-        )
+        raise _insecure_refused(identity)
     return identity

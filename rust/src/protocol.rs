@@ -1,8 +1,8 @@
 //! `quilt-auth`'s registry protocol for Python: each request is built and its
 //! answer parsed here, and sent by a Python executor
 //! (`quiltx.auth.transport.execute`) that never follows redirects. The
-//! executor returns `(status, final_url, body)`, or a string saying why no
-//! answer came.
+//! executor returns `(status, final_url, location, body)`, or a string saying
+//! why no answer came.
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -52,7 +52,8 @@ fn send(execute: &Bound<'_, PyAny>, request: &Request) -> PyResult<Outcome> {
     }
     let status: u16 = answer.get_item(0)?.extract()?;
     let final_url: String = answer.get_item(1)?.extract()?;
-    let body = answer.get_item(2)?.cast::<PyBytes>()?.as_bytes().to_vec();
+    let location: Option<String> = answer.get_item(2)?.extract()?;
+    let body = answer.get_item(3)?.cast::<PyBytes>()?.as_bytes().to_vec();
     let final_url = Url::parse(&final_url).map_err(|_| {
         auth_err(&Error::InvalidRegistryResponse(
             "the executor reported a final URL that does not parse".into(),
@@ -61,6 +62,7 @@ fn send(execute: &Bound<'_, PyAny>, request: &Request) -> PyResult<Outcome> {
     Ok(Ok(Response {
         status,
         final_url,
+        location,
         body,
     }))
 }
@@ -123,8 +125,7 @@ pub(crate) fn sign_in(
 }
 
 /// An access token for the code the registry's browser login page shows,
-/// from `/api/token`. quilt-auth has no builder for this request yet; its
-/// answer has the `/api/login` shape, so the crate's login parser reads it.
+/// from `/api/token`.
 #[pyfunction]
 #[pyo3(signature = (registry_url, code, execute, insecure=false))]
 pub(crate) fn redeem_code(
@@ -134,19 +135,7 @@ pub(crate) fn redeem_code(
     insecure: bool,
 ) -> PyResult<String> {
     let registry = endpoint(registry_url, insecure)?;
-    let url = registry.join("api/token");
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("refresh_token", code)
-        .finish();
-    let request = Request {
-        method: Method::Post,
-        url,
-        headers: vec![(
-            "content-type",
-            "application/x-www-form-urlencoded".to_owned(),
-        )],
-        body: Some(body.into_bytes()),
-    };
+    let request = registry.redeem_code_request(&Secret::new(code));
     let token = registry
         .parse_login(send(execute, &request)?)
         .map_err(|e| auth_err(&e))?;

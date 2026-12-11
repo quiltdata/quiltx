@@ -3,9 +3,11 @@
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
 
-# method, url, headers, body -> (status, final_url, body), or why no answer came.
+# method, url, headers, body -> (status, final_url, location, body), or why no
+# answer came.
 Executor = Callable[
-    [str, str, list[tuple[str, str]], bytes | None], tuple[int, str, bytes] | str
+    [str, str, list[tuple[str, str]], bytes | None],
+    tuple[int, str, str | None, bytes] | str,
 ]
 
 class Keyring(Protocol):

@@ -233,6 +233,16 @@ def test_a_redirected_vend_is_refused_and_not_followed(fake_registry) -> None:
     assert "/stolen" not in [r["path"] for r in fake_registry.requests]
 
 
+def test_a_redirect_is_answered_with_its_location_unfollowed(fake_registry) -> None:
+    from quiltx.auth import transport
+
+    fake_registry.answer("GET", "/login", status=302, headers={"Location": "/code"})
+    answer = transport.execute("GET", f"{fake_registry.url}/login", [], None)
+    assert isinstance(answer, tuple)
+    assert (answer[0], answer[2]) == (302, "/code")
+    assert [r["path"] for r in fake_registry.requests] == ["/login"]
+
+
 def test_two_keys_for_one_registry_each_send_their_own(fake_registry) -> None:
     fake_registry.answer("GET", VEND, body=fake_registry.vend_body("ASIA1", _in(3600)))
     _native.vend(_context(fake_registry, "qk_first"))

@@ -210,7 +210,8 @@ class Catalog(CatalogContext):
         ``ensure_auth()`` call.
 
         ``insecure=True`` allows plain http to a literal loopback catalog,
-        such as ``127.0.0.1:3000``, for testing local catalog builds.
+        such as ``127.0.0.1:3000``, for testing local catalog builds, and
+        raises ValueError for any other catalog.
         """
         from quiltx.identity import build_catalog_url
 

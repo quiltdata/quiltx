@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 
 from quiltx.auth import store as credentials
 from quiltx.stack import Catalog
@@ -116,6 +117,12 @@ def test_catalog_from_dns_no_io():
     cat = Catalog.from_dns("nightly.quilttest.com", source="flag", auth_required=False)
     assert cat.catalog_name == "nightly.quilttest.com"
     cat.ensure_auth()  # auth_required=False — no-op
+
+
+@pytest.mark.parametrize("dns", ["localhost:3000", "example.com"])
+def test_catalog_from_dns_insecure_is_refused_off_loopback(dns):
+    with pytest.raises(ValueError, match=f"literal loopback .*127.0.0.1, not {dns}"):
+        Catalog.from_dns(dns, source="flag", insecure=True)
 
 
 def test_catalog_from_dns_api_key_threaded_to_resolver():
