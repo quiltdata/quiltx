@@ -56,7 +56,7 @@ def test_ensure_auth_raises_no_credentials():
 # ---------------------------------------------------------------------------
 
 
-def test_ensure_auth_uses_keyring_api_key():
+def test_ensure_auth_uses_keyring_api_key(accepting_registry):
     """ensure_auth() pulls API key from keyring and calls login_with_api_key."""
 
     credentials.store("test.example.com", "qk_stored")

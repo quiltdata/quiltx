@@ -136,8 +136,7 @@ def test_a_blank_flag_falls_through_and_a_whitespace_one_is_refused():
 
 
 # ---------------------------------------------------------------------------
-# The store is read only when no explicit key was given, and its failure is
-# an error, never a reason to try something else
+# The store is read only when no explicit key was given
 # ---------------------------------------------------------------------------
 
 
@@ -153,13 +152,120 @@ def test_an_explicit_key_does_not_read_the_store(monkeypatch):
     assert auth.resolve_api(catalog()) == ("qk_env", "env")
 
 
-def test_a_store_failure_is_an_error():
+# ---------------------------------------------------------------------------
+# Auto mode skips a source that fails before the first credential
+# ---------------------------------------------------------------------------
+
+
+def rejecting(*keys: str):
+    """An acquire that refuses *keys*, as the registry answers 401."""
+
+    def acquire(api_key: str) -> None:
+        if api_key in keys:
+            raise errors.ApiKeyRejected("the registry rejected the API key")
+
+    return acquire
+
+
+def fake_login(monkeypatch, secret: str = "qk_minted") -> None:
+    from quiltx.tools.catalog import login as login_tool
+
+    monkeypatch.setattr(
+        login_tool,
+        "mint_api_key",
+        lambda *_a, **_kw: login_tool.MintedApiKey(secret, "m", None),
+    )
+
+
+def test_a_rejected_env_key_falls_through_to_the_stored_key(monkeypatch, capsys):
+    bind_env(monkeypatch, key="qk_secret_env_key")
+    credentials.store(DNS, "qk_stored")
+    acquire = rejecting("qk_secret_env_key")
+    assert auth.resolve_api(catalog(), acquire=acquire) == ("qk_stored", "keyring")
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping") == 1
+    assert "skipping QUILT_API_KEY" in err and "rejected" in err
+    assert "qk_secret_env_key" not in err
+
+
+def test_an_unreadable_store_falls_through_to_the_login(monkeypatch, capsys):
     corrupt_store()
+    fake_login(monkeypatch)
     with patch("sys.stdin.isatty", return_value=True):
-        with pytest.raises(errors.CredentialStoreError):
-            auth.resolve_cli(catalog(), cli_args())
+        result = auth.resolve_cli(catalog(), cli_args(), acquire=rejecting())
+    assert result == ("qk_minted", "auth-flow")
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping the stored API key") == 1
+    assert "No stored API key" not in err
+
+
+def test_when_every_source_fails_the_first_error_is_raised(monkeypatch, capsys):
+    bind_env(monkeypatch)
+    corrupt_store()
+    with pytest.raises(errors.ApiKeyRejected):
+        auth.resolve_api(catalog(), acquire=rejecting("qk_env"))
+    assert capsys.readouterr().err.count("WARNING: skipping") == 1
+    # Alone, the store's failure is the error.
+    monkeypatch.delenv("QUILT_API_KEY")
     with pytest.raises(errors.CredentialStoreError):
         auth.resolve_api(catalog())
+
+
+def test_a_rejected_explicit_key_fails_closed(monkeypatch, capsys):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    fake_login(monkeypatch)
+    with pytest.raises(errors.ApiKeyRejected):
+        auth.resolve_api(catalog(), api_key="qk_kw", acquire=rejecting("qk_kw"))
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(errors.ApiKeyRejected):
+            auth.resolve_cli(
+                catalog(), cli_args("qk_flag"), acquire=rejecting("qk_flag")
+            )
+    assert "WARNING: skipping" not in capsys.readouterr().err
+
+
+def test_the_catalog_skips_a_key_its_registry_rejects(
+    monkeypatch, fake_registry, capsys
+):
+    bind_env(monkeypatch, key="qk_env", registry=fake_registry.url)
+    local = Catalog.from_dns(
+        fake_registry.url.removeprefix("http://"), source="flag", insecure=True
+    )
+    credentials.store(local.catalog_name, "qk_stored")
+    fake_registry.answer("POST", "/graphql", status=401, body={})
+    fake_registry.answer("POST", "/graphql", body={"data": {"me": {"name": "u"}}})
+    assert local.key_context().registry_url.startswith(fake_registry.url)
+    assert local._resolved_key == "qk_stored"
+    assert fake_registry.bearers("/graphql") == ["Bearer qk_env", "Bearer qk_stored"]
+    assert capsys.readouterr().err.count("WARNING: skipping QUILT_API_KEY") == 1
+
+
+def test_a_refresh_failure_after_the_first_credential_fails_closed(
+    monkeypatch, fake_registry
+):
+    import datetime as dt
+
+    from quiltx.auth import _native, session
+
+    def expiring(key_id: str, seconds: int) -> dict[str, str]:
+        when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)
+        return fake_registry.vend_body(key_id, when.isoformat())
+
+    vend = "/api/auth/get_credentials"
+    bind_env(monkeypatch, key="qk_env", registry=fake_registry.url)
+    local = Catalog.from_dns(
+        fake_registry.url.removeprefix("http://"), source="flag", insecure=True
+    )
+    credentials.store(local.catalog_name, "qk_stored")
+    fake_registry.answer("GET", vend, body=expiring("ASIAFIRST", 3600))
+    fake_registry.answer("GET", vend, body=expiring("ASIALOAD", 60))
+    fake_registry.answer("GET", vend, status=401, body={})
+    context = local.key_context(first=_native.vend)
+    creds = session.catalog_botocore_session(context).get_credentials()
+    with pytest.raises(errors.ApiKeyRejected):
+        creds.get_frozen_credentials()
+    assert set(fake_registry.bearers(vend)) == {"Bearer qk_env"}
 
 
 # ---------------------------------------------------------------------------

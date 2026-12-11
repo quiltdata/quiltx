@@ -590,7 +590,7 @@ def _control_account_id_from_catalog(catalog_arg: str) -> str:
     tracks ``AWS_PROFILE`` would silently produce a bucket policy granting an
     unrelated account (issue #91).
     """
-    from quiltx.auth import session
+    from quiltx.auth import _native, session
     from quiltx.auth.errors import CatalogAuthError
 
     catalog = stack_lib.resolve_catalog_context(catalog_arg)
@@ -604,7 +604,9 @@ def _control_account_id_from_catalog(catalog_arg: str) -> str:
         )
         return account_id
     try:
-        account_id = session.catalog_sts_account_id(catalog.key_context())
+        # A source whose vend fails is skipped, as for any first credential.
+        context = catalog.key_context(first=_native.vend)
+        account_id = session.catalog_sts_account_id(context)
     except CatalogAuthError as exc:
         raise RuntimeError(
             f"{exc}. Pass --control-account-id or --principal explicitly, or "

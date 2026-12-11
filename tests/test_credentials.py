@@ -326,7 +326,7 @@ def test_concurrent_writers_lose_no_key():
     assert listed["w3-7.example.com"]["api_key"] == "qk_3_7"
 
 
-def test_only_an_explicit_save_writes(monkeypatch):
+def test_only_an_explicit_save_writes(monkeypatch, accepting_registry):
     # Resolving and using a key never stores it.
     monkeypatch.setenv("QUILT_API_KEY", "qk_env")
     monkeypatch.setenv("QUILT_REGISTRY_URL", "https://registry.example.com")

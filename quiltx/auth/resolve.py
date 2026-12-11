@@ -1,16 +1,20 @@
 """Which API key an operation on a catalog uses.
 
-The ladder is quilt-auth's selection, run once per operation:
+An explicit key, ``--api-key`` (CLI) or ``api_key=`` (API), is used alone,
+and its failure is the operation's. Without one, auto mode tries in order:
 
-  1. an explicit key: ``--api-key`` (CLI) or ``api_key=`` (API), else
-     ``QUILT_API_KEY`` when ``QUILT_REGISTRY_URL`` binds it to this catalog's
+  1. ``QUILT_API_KEY`` when ``QUILT_REGISTRY_URL`` binds it to this catalog's
      registry;
   2. the key stored for the catalog;
-  3. CLI only: the interactive login, which mints and stores a key;
-  4. an error.
+  3. CLI only: the interactive login, which mints and stores a key.
 
-``source`` is one of "flag", "env", "keyring", "auth-flow". Once chosen, a key
-is used alone: its failure never moves the operation to another.
+A source that is absent is passed over. One that fails before the
+operation's first credential (the caller's ``acquire``) is skipped with a
+warning that never shows the key. If none works, the first failure is
+raised. Once a source has produced the first credential it is fixed: a later
+failure, such as a refused refresh, ends the operation.
+
+``source`` is one of "flag", "env", "keyring", "auth-flow".
 
 ``QUILT_API_KEY`` applies only when the catalog's discovered registry has the
 origin of ``QUILT_REGISTRY_URL``. An unbound key is ignored with one warning
@@ -24,7 +28,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from quiltx.auth import _native
 from quiltx.auth import store as credentials
@@ -37,6 +41,10 @@ CredentialSource = Literal["flag", "env", "keyring", "auth-flow"]
 
 API_KEY_ENV = "QUILT_API_KEY"
 REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
+
+
+# Acquires the operation's first credential with a key; raises if it cannot.
+Acquire = Callable[[str], object]
 
 
 class ResolvedCredentials(NamedTuple):
@@ -106,16 +114,12 @@ def _no_prompt_active(args: object | None) -> bool:
 
 
 def _select(
-    catalog: "Catalog", explicit: str | None, *, skip_keyring: bool
+    catalog: "Catalog", explicit: str | None, source: CredentialSource
 ) -> ResolvedCredentials | None:
-    """The explicit key, flag or env, else the stored one, else None."""
-    source: CredentialSource = "flag"
-    if not explicit:
-        explicit = env_api_key(catalog)
-        source = "env"
+    """*explicit* if given, else the stored key, else None."""
     # An explicit key never reads the store, so it must not start the keyring.
-    keyring = None if skip_keyring or explicit else credentials.keyring_backend()
-    selected = _native.select_key(catalog.catalog_name, explicit, skip_keyring, keyring)
+    keyring = None if explicit else credentials.keyring_backend()
+    selected = _native.select_key(catalog.catalog_name, explicit, False, keyring)
     if selected is None:
         return None
     kind, entry = selected
@@ -124,34 +128,11 @@ def _select(
     )
 
 
-def resolve_cli(
-    catalog: "Catalog",
-    args: object | None = None,
-    *,
-    skip_keyring: bool = False,
-) -> ResolvedCredentials:
-    """Resolve the API key for a CLI invocation.
-
-    ``args`` is the parsed argparse.Namespace (may be None).
-    """
-    found = _select(catalog, getattr(args, "api_key", None), skip_keyring=skip_keyring)
-    if found is not None:
-        return found
+def _login(catalog: "Catalog") -> ResolvedCredentials:
+    """The CLI's interactive login, which mints and stores a key."""
+    from quiltx.tools.catalog import login as login_tool
 
     dns = catalog.catalog_name
-    if _no_prompt_active(args) or not sys.stdin.isatty():
-        raise CredentialError(
-            f"No API key available for {dns}. Provide --api-key, set "
-            f"{API_KEY_ENV} with {REGISTRY_URL_ENV}, or run "
-            f"`quiltx catalog api-key --catalog {dns}` interactively."
-        )
-
-    if skip_keyring:
-        print(f"Stored API key for {dns} was rejected.", file=sys.stderr)
-    else:
-        print(f"No stored API key for {dns}.", file=sys.stderr)
-
-    from quiltx.tools.catalog import login as login_tool
 
     try:
         minted = login_tool.mint_api_key(
@@ -167,19 +148,118 @@ def resolve_cli(
     return ResolvedCredentials(minted.secret, "auth-flow")
 
 
+_SOURCE_NAMES = {
+    "env": API_KEY_ENV,
+    "keyring": "the stored API key",
+    "auth-flow": "the interactive login",
+}
+
+
+def _resolve(
+    catalog: "Catalog",
+    explicit: str | None,
+    *,
+    skip_keyring: bool,
+    acquire: Acquire | None,
+    login: bool,
+    no_key: str,
+) -> ResolvedCredentials:
+    """An explicit key alone, else the first auto source that works.
+
+    A source fails if finding its key or ``acquire`` (the operation's first
+    credential) raises; it is skipped with a warning and the next tried. If
+    every source is absent or fails, the first failure is raised.
+    """
+    if explicit:
+        found = _select(catalog, explicit, "flag")
+        assert found is not None
+        if acquire is not None:
+            acquire(found.api_key)
+        return found
+
+    sources: list[tuple[CredentialSource, Callable[[], ResolvedCredentials | None]]]
+    sources = []
+    env_key = env_api_key(catalog)
+    if env_key:
+        sources.append(("env", lambda: _select(catalog, env_key, "env")))
+    if not skip_keyring:
+        sources.append(("keyring", lambda: _select(catalog, None, "keyring")))
+    if login:
+        sources.append(("auth-flow", lambda: _login(catalog)))
+
+    first_error: Exception | None = None
+    for i, (source, find) in enumerate(sources):
+        try:
+            found = find()
+            if found is None:
+                if source == "keyring" and login:
+                    print(
+                        f"No stored API key for {catalog.catalog_name}.",
+                        file=sys.stderr,
+                    )
+                continue
+            if acquire is not None:
+                acquire(found.api_key)
+            return found
+        except (CatalogAuthError, CredentialError) as exc:
+            first_error = first_error or exc
+            if i + 1 < len(sources):
+                print(
+                    f"WARNING: skipping {_SOURCE_NAMES[source]} for "
+                    f"{catalog.catalog_name}: {exc}",
+                    file=sys.stderr,
+                )
+    if first_error is not None:
+        raise first_error
+    raise CredentialError(no_key)
+
+
+def resolve_cli(
+    catalog: "Catalog",
+    args: object | None = None,
+    *,
+    skip_keyring: bool = False,
+    acquire: Acquire | None = None,
+) -> ResolvedCredentials:
+    """Resolve the API key for a CLI invocation.
+
+    ``args`` is the parsed argparse.Namespace (may be None). The interactive
+    login is a source only on a terminal without ``--no-prompt``.
+    """
+    dns = catalog.catalog_name
+    explicit = getattr(args, "api_key", None)
+    return _resolve(
+        catalog,
+        explicit,
+        skip_keyring=skip_keyring,
+        acquire=acquire,
+        # An explicit key needs no stdin, which may be closed.
+        login=not explicit and not _no_prompt_active(args) and sys.stdin.isatty(),
+        no_key=(
+            f"No API key available for {dns}. Provide --api-key, set "
+            f"{API_KEY_ENV} with {REGISTRY_URL_ENV}, or run "
+            f"`quiltx catalog api-key --catalog {dns}` interactively."
+        ),
+    )
+
+
 def resolve_api(
     catalog: "Catalog",
     *,
     api_key: str | None = None,
     skip_keyring: bool = False,
+    acquire: Acquire | None = None,
 ) -> ResolvedCredentials:
     """Resolve the API key for an API (non-CLI) invocation. Never prompts."""
-    found = _select(catalog, api_key, skip_keyring=skip_keyring)
-    if found is not None:
-        return found
-    dns = catalog.catalog_name
-    raise CredentialError(
-        f"No API key available for {dns}. Pass api_key=... to "
-        f"Catalog.from_dns, set {API_KEY_ENV} with {REGISTRY_URL_ENV}, or run "
-        "a CLI command first to store one."
+    return _resolve(
+        catalog,
+        api_key,
+        skip_keyring=skip_keyring,
+        acquire=acquire,
+        login=False,
+        no_key=(
+            f"No API key available for {catalog.catalog_name}. Pass api_key=... "
+            f"to Catalog.from_dns, set {API_KEY_ENV} with {REGISTRY_URL_ENV}, or "
+            "run a CLI command first to store one."
+        ),
     )

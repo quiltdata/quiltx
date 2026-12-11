@@ -40,7 +40,7 @@ def _make_catalog(dns: str, *, auth_required: bool = True) -> Catalog:
 # ---------------------------------------------------------------------------
 
 
-def test_two_catalogs_bind_sequentially():
+def test_two_catalogs_bind_sequentially(accepting_registry):
     """ensure_auth for cat_a then cat_b: each binds quilt3 to its own registry."""
     dns_a = "cat-a.example.com"
     dns_b = "cat-b.example.com"
@@ -125,7 +125,7 @@ def test_catalog_from_dns_insecure_is_refused_off_loopback(dns):
         Catalog.from_dns(dns, source="flag", insecure=True)
 
 
-def test_catalog_from_dns_api_key_threaded_to_resolver():
+def test_catalog_from_dns_api_key_threaded_to_resolver(accepting_registry):
     """api_key passed to from_dns is used as the API-ladder step 1."""
     keys_used: list[tuple[str, str]] = []
 

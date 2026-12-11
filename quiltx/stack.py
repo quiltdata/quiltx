@@ -136,32 +136,55 @@ class Catalog(CatalogContext):
         assert self._registry_url is not None
         return self._registry_url
 
-    def key_context(self, args: Any = None, *, skip_keyring: bool = False) -> Any:
+    def key_context(
+        self,
+        args: Any = None,
+        *,
+        skip_keyring: bool = False,
+        first: Callable[[Any], object] | None = None,
+    ) -> Any:
         """This catalog's API key, bound to its registry, for credential vending.
 
         The key comes from ``resolve_cli`` when *args* (the parsed CLI
         namespace) is given, else ``resolve_api``. ``skip_keyring`` is set by
         the retry envelope after an auth failure so the resolver re-prompts
         instead of replaying the bad stored key ([06 §5 step 3]).
+
+        *first* acquires the operation's first credential with a candidate's
+        context, by default checking that the registry accepts the key; a
+        candidate it fails on is skipped in auto mode.
         """
         if self._key_context is not None and not skip_keyring:
             return self._key_context
 
         from quiltx.auth import CredentialError, _native, resolve_api, resolve_cli
 
+        acquire_first = first or _native.validate
+        context: Any = None
+
+        def acquire(api_key: str) -> None:
+            nonlocal context
+            candidate = _native.KeyContext(
+                self.registry_url, api_key, insecure=self.insecure
+            )
+            acquire_first(candidate)
+            context = candidate
+
         try:
             if args is not None:
-                resolved = resolve_cli(self, args, skip_keyring=skip_keyring)
+                resolved = resolve_cli(
+                    self, args, skip_keyring=skip_keyring, acquire=acquire
+                )
             else:
                 resolved = resolve_api(
-                    self, api_key=self._api_key, skip_keyring=skip_keyring
+                    self,
+                    api_key=self._api_key,
+                    skip_keyring=skip_keyring,
+                    acquire=acquire,
                 )
         except CredentialError as exc:
             raise ValueError(str(exc)) from exc
 
-        context = _native.KeyContext(
-            self.registry_url, resolved.api_key, insecure=self.insecure
-        )
         object.__setattr__(self, "_resolved_key", resolved.api_key)
         object.__setattr__(self, "_key_context", context)
         return context

@@ -32,6 +32,16 @@ def isolated_key_store(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> Non
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture
+def accepting_registry(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every registry accepts every key; returns the contexts checked."""
+    from quiltx.auth import _native
+
+    checked: list[Any] = []
+    monkeypatch.setattr(_native, "validate", checked.append)
+    return checked
+
+
 class FakeRegistry:
     """A catalog and its registry on one loopback HTTP server.
 

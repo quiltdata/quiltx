@@ -341,7 +341,9 @@ anything itself, so this crate only binds it to Python (`rust/src/`):
   crate's selection ladder.
 - `python.rs`: the extension module, with `core_version()` and `ping()`.
 
-Change protocol, store or ladder behavior in `quilt-auth`, not here.
+Change protocol, store or ladder behavior in `quilt-auth`, not here. Auto
+mode's fall-through, which skips a source that fails before the first
+credential, is `quiltx/auth/resolve.py`.
 `tests/test_core_parity.py` compares the store's directory with `platformdirs`
 on the machine running the test. After editing Rust, rebuild the extension into
 the venv with `uv sync --reinstall-package quiltx`. `./poe test` and

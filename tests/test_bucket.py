@@ -18,7 +18,7 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from quiltx import bucket as bucket_lib
-from quiltx.auth import errors
+from quiltx.auth import _native, errors
 from quiltx.bucket import AddBucketResult, add_bucket
 from quiltx.tools import bucket as bucket_tool
 
@@ -1713,7 +1713,7 @@ def _install_prepare_catalog_fakes(
     def key_context(*args, **kwargs):
         if not allow_auth:
             raise AssertionError("cached stack metadata must not authenticate")
-        auth_calls.append("auth")
+        auth_calls.append(kwargs.get("first"))
         return "the catalog's key context"
 
     catalog = SimpleNamespace(
@@ -1788,7 +1788,8 @@ def test_prepare_catalog_falls_back_to_catalog_credentials(monkeypatch, capsys) 
 
     captured = capsys.readouterr()
     assert result == 0
-    assert auth_calls == ["auth"]
+    # The vend is the first credential, so a source it fails on is skipped.
+    assert auth_calls == [_native.vend]
     assert control_ids == ["123456789012"]
     assert applied == [plan]
     assert json.loads(captured.out) == plan.handoff()
@@ -1825,7 +1826,7 @@ def test_prepare_catalog_fails_when_the_registry_vends_nothing(
 
     captured = capsys.readouterr()
     assert result == 1
-    assert auth_calls == ["auth"]
+    assert auth_calls == [_native.vend]
     assert "the registry rejected the API key" in captured.err
     assert "--control-account-id" in captured.err
     assert "Control account" not in captured.err

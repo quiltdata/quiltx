@@ -51,6 +51,12 @@ messages go to stderr; the API key is the only stdout output in no-store mode.
 as `QUILT_REGISTRY_URL`, and is never sent to any other. Without
 `QUILT_REGISTRY_URL`, quiltx ignores `QUILT_API_KEY` with a warning.
 
+Without `--api-key` (or `api_key=` in Python), quiltx tries `QUILT_API_KEY`,
+then the stored key, then, on a terminal, an interactive login. A source whose key
+is rejected or cannot be read is skipped with one warning, and if none works the
+first failure is reported. A key passed explicitly is used alone. Once a key has
+worked, a later failure ends the command rather than switching to another key.
+
 ### Tools
 
 - **bucket** — Register cross-account S3 buckets with Quilt (policy, SNS, notifications)
