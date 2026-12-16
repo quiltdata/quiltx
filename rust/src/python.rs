@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 
-use crate::{protocol, store};
+use crate::{protocol, store, walk};
 
 /// Version of this Rust crate, from `Cargo.toml` (not the Python package version).
 #[pyfunction]
@@ -35,6 +35,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(store::store_remove, m)?)?;
     m.add_function(wrap_pyfunction!(store::store_catalogs, m)?)?;
     m.add_function(wrap_pyfunction!(store::select_key, m)?)?;
+    m.add_function(wrap_pyfunction!(walk::auto_order, m)?)?;
+    m.add_class::<walk::PyWalk>()?;
     Ok(())
 }
 

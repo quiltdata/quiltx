@@ -75,6 +75,8 @@ store_save = _core.store_save
 store_remove = _core.store_remove
 store_catalogs = _core.store_catalogs
 select_key = _core.select_key
+Walk = _core.Walk
+auto_order = _core.auto_order
 
 
 def vend(context: KeyContext) -> dict:

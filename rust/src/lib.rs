@@ -18,3 +18,6 @@ mod python;
 
 #[cfg(feature = "python")]
 mod store;
+
+#[cfg(feature = "python")]
+mod walk;
