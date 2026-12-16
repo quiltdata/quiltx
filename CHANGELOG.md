@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-16
+
 ### Changed
 
 - Catalog sign-in and API-key storage use `quilt-auth`, preserving existing credentials and adding registry-bound `QUILT_API_KEY` in place of `QUILTX_API_KEY`. Automatic selection tries the stored key, then `QUILT_API_KEY`, then an interactive login on a terminal. It validates before replacing a saved key, keeps the selected identity after a command starts, and reads lower-priority sources only when needed ([#165](https://github.com/quiltdata/quiltx/pull/165))
