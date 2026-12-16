@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 
 from quiltx.auth import store as credentials
 from quiltx.stack import Catalog
@@ -13,30 +14,24 @@ from quiltx.stack import Catalog
 # ---------------------------------------------------------------------------
 
 
-def _no_keyring(monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: False)
+def _registry(dns: str) -> str:
+    return f"https://registry.{dns}"
 
 
-def _tmp_fallback(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        credentials, "_fallback_path", lambda: tmp_path / "credentials.json"
-    )
-    monkeypatch.setattr(
-        credentials, "_index_path", lambda: tmp_path / "credentials_index.json"
-    )
-    monkeypatch.setattr(credentials, "_FILE_FALLBACK_WARNED", False)
-
-
-def _clear_env(monkeypatch):
-    monkeypatch.delenv("QUILTX_API_KEY", raising=False)
+def _known_registry(catalog: Catalog) -> Catalog:
+    """Set the registry discovery would find, so no request is sent."""
+    object.__setattr__(catalog, "_registry_url", _registry(catalog.catalog_name))
+    return catalog
 
 
 def _make_catalog(dns: str, *, auth_required: bool = True) -> Catalog:
-    return Catalog(
-        catalog_name=dns,
-        catalog_url=f"https://{dns}",
-        source="flag",
-        auth_required=auth_required,
+    return _known_registry(
+        Catalog(
+            catalog_name=dns,
+            catalog_url=f"https://{dns}",
+            source="flag",
+            auth_required=auth_required,
+        )
     )
 
 
@@ -45,12 +40,8 @@ def _make_catalog(dns: str, *, auth_required: bool = True) -> Catalog:
 # ---------------------------------------------------------------------------
 
 
-def test_two_catalogs_bind_sequentially(tmp_path, monkeypatch):
-    """ensure_auth for cat_a then cat_b: each binds quilt3 to its own URL."""
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    _clear_env(monkeypatch)
-
+def test_two_catalogs_bind_sequentially(accepting_registry):
+    """ensure_auth for cat_a then cat_b: each binds quilt3 to its own registry."""
     dns_a = "cat-a.example.com"
     dns_b = "cat-b.example.com"
 
@@ -70,23 +61,22 @@ def test_two_catalogs_bind_sequentially(tmp_path, monkeypatch):
         ),
         patch(
             "quiltx.quilt3_facade.login_with_api_key",
-            lambda key, catalog_url: keys_used.append((key, catalog_url)),
+            lambda key, registry_url: keys_used.append((key, registry_url)),
         ),
     ):
         cat_a.ensure_auth()
         cat_b.ensure_auth()
 
-    assert bound_to == ["https://cat-a.example.com", "https://cat-b.example.com"]
+    assert bound_to == [_registry(dns_a), _registry(dns_b)]
     assert keys_used == [
-        ("qk_for_a", "https://cat-a.example.com"),
-        ("qk_for_b", "https://cat-b.example.com"),
+        ("qk_for_a", _registry(dns_a)),
+        ("qk_for_b", _registry(dns_b)),
     ]
+    assert cat_a.key_context().registry_url == _registry(dns_a) + "/"
+    assert cat_b.key_context().registry_url == _registry(dns_b) + "/"
 
 
-def test_keyring_entries_dont_cross_contaminate(tmp_path, monkeypatch):
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-
+def test_keyring_entries_dont_cross_contaminate():
     credentials.store("cat-a.example.com", "qk_a")
     credentials.store("cat-b.example.com", "qk_b")
 
@@ -97,10 +87,7 @@ def test_keyring_entries_dont_cross_contaminate(tmp_path, monkeypatch):
     assert entry_b is not None and entry_b["api_key"] == "qk_b"
 
 
-def test_forget_one_does_not_affect_other(tmp_path, monkeypatch):
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-
+def test_forget_one_does_not_affect_other():
     credentials.store("cat-a.example.com", "qk_a")
     credentials.store("cat-b.example.com", "qk_b")
 
@@ -132,15 +119,19 @@ def test_catalog_from_dns_no_io():
     cat.ensure_auth()  # auth_required=False — no-op
 
 
-def test_catalog_from_dns_api_key_threaded_to_resolver(tmp_path, monkeypatch):
-    """api_key passed to from_dns is used as the API-ladder step 1."""
-    _no_keyring(monkeypatch)
-    _tmp_fallback(monkeypatch, tmp_path)
-    _clear_env(monkeypatch)
+@pytest.mark.parametrize("dns", ["localhost:3000", "example.com"])
+def test_catalog_from_dns_insecure_is_refused_off_loopback(dns):
+    with pytest.raises(ValueError, match=f"literal loopback .*127.0.0.1, not {dns}"):
+        Catalog.from_dns(dns, source="flag", insecure=True)
 
+
+def test_catalog_from_dns_api_key_threaded_to_resolver(accepting_registry):
+    """api_key passed to from_dns is used as the API-ladder step 1."""
     keys_used: list[tuple[str, str]] = []
 
-    cat = Catalog.from_dns("kw.example.com", source="flag", api_key="qk_kw")
+    cat = _known_registry(
+        Catalog.from_dns("kw.example.com", source="flag", api_key="qk_kw")
+    )
 
     with (
         patch(
@@ -149,9 +140,9 @@ def test_catalog_from_dns_api_key_threaded_to_resolver(tmp_path, monkeypatch):
         ),
         patch(
             "quiltx.quilt3_facade.login_with_api_key",
-            lambda key, catalog_url: keys_used.append((key, catalog_url)),
+            lambda key, registry_url: keys_used.append((key, registry_url)),
         ),
     ):
         cat.ensure_auth()
 
-    assert keys_used == [("qk_kw", "https://kw.example.com")]
+    assert keys_used == [("qk_kw", _registry("kw.example.com"))]

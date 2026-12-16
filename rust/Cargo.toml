@@ -14,12 +14,10 @@ name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# The Python extension and the modules that still call into Python. On by
-# default, so the wheel build is unchanged; a Rust consumer that wants only the
-# pure parts (`dns`, `paths`, which come from `quilt-auth`) sets
-# `default-features = false`.
+# The Python extension, which is all this crate holds. On by default, so the
+# wheel build is unchanged; without it the crate builds empty, with no PyO3.
 default = ["python"]
-python = ["dep:pyo3", "dep:serde_json"]
+python = ["dep:pyo3", "dep:quilt-auth", "dep:url"]
 
 [dependencies]
 # abi3-py310 matches requires-python >=3.10: one wheel per platform serves every
@@ -27,15 +25,9 @@ python = ["dep:pyo3", "dep:serde_json"]
 # (see [tool.maturin] features in pyproject.toml), so `cargo test` can still link
 # against libpython.
 pyo3 = { version = "0.30", features = ["abi3-py310"], optional = true }
-# Catalog-name normalization (`dns`) and credential locations (`paths`), shared
-# with quilt-rs. Pinned by commit; re-pin to the commit on quilt-rs `main` that
-# holds the crate. It builds without Python, so the `python` feature below leaves
-# it alone.
-quilt-auth = { git = "https://github.com/quiltdata/quilt-rs", rev = "70fd37a1ea5699aacc49e2ee11ec08bf98d5c26d" }
-# Ordered JSON maps, so a rewrite keeps key order; dumps is in store.rs so it
-# matches Python's json.dumps (ensure_ascii, indent=2). arbitrary_precision and
-# float_roundtrip let us read out-of-range floats and large integers.
-serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "float_roundtrip"], optional = true }
+# The registry protocol, key store and selection, shared with Quilt's own clients.
+quilt-auth = { version = "0.2.0", optional = true }
+url = { version = "2", optional = true }
 
 [profile.release]
 # Smaller wheels: the extension ships in every platform file.

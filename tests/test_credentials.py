@@ -1,108 +1,176 @@
-"""Tests for quiltx.auth.store (keyring-backed + file fallback)."""
+"""Tests for quiltx.auth.store: the key store QuiltX shares with Quilt's clients.
+
+The autouse ``isolated_key_store`` fixture points ``QUILT_AUTH_DIR`` at an
+empty directory and leaves the store without a keyring; tests that want one
+inject it.
+"""
 
 from __future__ import annotations
 
+import functools
+import json
+import os
+import subprocess
 import sys
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from quiltx import auth
+from quiltx.auth import errors
 from quiltx.auth import store as credentials
+from quiltx.stack import Catalog
+
+DNS = "nightly.quilttest.com"
+# Taken at import, before the autouse fixture replaces it.
+_REAL_BACKEND = credentials.keyring_backend
 
 
-def _mock_no_keyring(monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: False)
+class MemoryKeyring:
+    """A keyring in the shape quilt-auth calls."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], str] = {}
+
+    def get(self, service: str, account: str) -> str | None:
+        return self.entries.get((service, account))
+
+    def set(self, service: str, account: str, secret: str) -> None:
+        self.entries[(service, account)] = secret
+
+    def delete(self, service: str, account: str) -> None:
+        self.entries.pop((service, account), None)
 
 
-def _use_tmp_fallback(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        credentials, "_fallback_path", lambda: tmp_path / "credentials.json"
+@pytest.fixture
+def keyring(monkeypatch) -> MemoryKeyring:
+    memory = MemoryKeyring()
+    monkeypatch.setattr(credentials, "keyring_backend", lambda: memory)
+    return memory
+
+
+def store_file(name: str = "credentials.json") -> Path:
+    return credentials.store_dir() / name
+
+
+# ---------------------------------------------------------------------------
+# Where the store is
+# ---------------------------------------------------------------------------
+
+
+def test_quilt_auth_dir_is_the_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUILT_AUTH_DIR", str(tmp_path))
+    credentials.store(DNS, "qk_abc")
+    assert (tmp_path / "credentials.json").is_file()
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="XDG_DATA_HOME is Linux-only"
+)
+def test_a_key_saved_by_an_earlier_release_is_read(tmp_path, monkeypatch):
+    # The store is where quiltx has always kept its keys, so a key an earlier
+    # release saved there, with its expiry in Unix seconds, still works.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    old = tmp_path / "quiltx"
+    old.mkdir()
+    (old / "credentials.json").write_text(
+        json.dumps({DNS: {"api_key": "qk_old", "name": "ci", "expires_at": 1798761600}})
     )
-    monkeypatch.setattr(
-        credentials, "_index_path", lambda: tmp_path / "credentials_index.json"
-    )
+    monkeypatch.delenv("QUILT_AUTH_DIR")
+    assert credentials.store_dir() == old
+    expected = {
+        "api_key": "qk_old",
+        "name": "ci",
+        "expires_at": "2027-01-01T00:00:00Z",
+    }
+    assert credentials.get(DNS) == expected
+    assert credentials.catalog_list() == [(DNS, expected)]
+
+
+# ---------------------------------------------------------------------------
+# The owner-only file, without a keyring
+# ---------------------------------------------------------------------------
+
+
+def test_file_round_trip_with_metadata():
+    assert credentials.get(DNS) is None
+    credentials.store(DNS, "qk_abc", name="laptop", expires_at="2027-05-04T00:00:00Z")
+    assert credentials.get(DNS) == {
+        "api_key": "qk_abc",
+        "name": "laptop",
+        "expires_at": "2027-05-04T00:00:00Z",
+    }
+    assert credentials.has_credentials(DNS)
+    on_disk = json.loads(store_file().read_text())
+    assert on_disk == {
+        DNS: {
+            "api_key": "qk_abc",
+            "name": "laptop",
+            "expires_at": "2027-05-04T00:00:00Z",
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "bad", ["not-a-key", " ", "", " qk_abc", "qk_abc\n", "qk_ab cd"]
+)
+def test_only_a_qk_key_is_saved(bad):
+    with pytest.raises(errors.InvalidInput, match="qk_"):
+        credentials.store(DNS, bad)
+    assert credentials.catalog_list() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_the_file_is_owner_only():
+    credentials.store(DNS, "qk_abc")
+    assert store_file().stat().st_mode & 0o777 == 0o600
+    assert store_file().parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_the_first_file_write_warns_once(monkeypatch, capfd):
     monkeypatch.setattr(credentials, "_FILE_FALLBACK_WARNED", False)
+    credentials.store(DNS, "qk_a")
+    credentials.store("other.example.com", "qk_b")
+    err = capfd.readouterr().err
+    assert err.count("No system keyring backend found") == 1
+    assert str(store_file()) in err
 
 
-# ---------------------------------------------------------------------------
-# File-fallback tests (no keyring backend)
-# ---------------------------------------------------------------------------
+def test_delete_is_idempotent():
+    credentials.store(DNS, "qk_abc")
+    credentials.delete(DNS)
+    credentials.delete(DNS)
+    assert credentials.get(DNS) is None
 
 
-def test_file_fallback_get_none_when_missing(tmp_path, monkeypatch):
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-    assert credentials.get("nightly.quilttest.com") is None
+def test_list_is_sorted_and_never_holds_more_than_the_entries():
+    credentials.store("b.example.com", "qk_b", name="b")
+    credentials.store("a.example.com", "qk_a")
+    assert credentials.catalog_list() == [
+        ("a.example.com", {"api_key": "qk_a", "name": None, "expires_at": None}),
+        ("b.example.com", {"api_key": "qk_b", "name": "b", "expires_at": None}),
+    ]
 
 
-def test_file_fallback_set_and_get(tmp_path, monkeypatch, capfd):
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    credentials.set("nightly.quilttest.com", "qk_test_value")
-    result = credentials.get("nightly.quilttest.com")
-    assert result is not None
-    assert result["api_key"] == "qk_test_value"
-    # Paste-only bootstrap leaves metadata null
-    assert result.get("name") is None
-    assert result.get("expires_at") is None
-
-    # Warning should have been printed
-    captured = capfd.readouterr()
-    assert "WARNING" in captured.err
+def test_catalogs_on_two_local_ports_keep_two_keys():
+    credentials.store("127.0.0.1:3000", "qk_one")
+    credentials.store("127.0.0.1:3001", "qk_two")
+    assert credentials.get("127.0.0.1:3000")["api_key"] == "qk_one"
+    assert credentials.get("127.0.0.1:3001")["api_key"] == "qk_two"
 
 
-def test_file_fallback_set_with_metadata(tmp_path, monkeypatch):
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    credentials.set(
-        "nightly.quilttest.com",
-        "qk_named",
-        name="ci-runner",
-        expires_at=1_800_000_000,
-    )
-    result = credentials.get("nightly.quilttest.com")
-    assert result is not None
-    assert result["api_key"] == "qk_named"
-    assert result["name"] == "ci-runner"
-    assert result["expires_at"] == 1_800_000_000
-
-
-def test_file_fallback_delete_idempotent(tmp_path, monkeypatch):
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    credentials.set("nightly.quilttest.com", "qk_value")
-    credentials.delete("nightly.quilttest.com")
-    assert credentials.get("nightly.quilttest.com") is None
-    credentials.delete("nightly.quilttest.com")  # idempotent
-
-
-def test_file_fallback_has_credentials(tmp_path, monkeypatch):
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    assert not credentials.has_credentials("nightly.quilttest.com")
-    credentials.set("nightly.quilttest.com", "qk_value")
-    assert credentials.has_credentials("nightly.quilttest.com")
-
-
-def test_file_fallback_list(tmp_path, monkeypatch):
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    credentials.set("a.example.com", "qk_a", name="alice-key")
-    credentials.set("b.example.com", "qk_b")
-
-    entries = credentials.catalog_list()
-    dns_list = [e[0] for e in entries]
-    assert "a.example.com" in dns_list
-    assert "b.example.com" in dns_list
-    # Entries carry full metadata
-    by_dns = dict(entries)
-    assert by_dns["a.example.com"]["api_key"] == "qk_a"
-    assert by_dns["a.example.com"]["name"] == "alice-key"
+def test_a_malformed_file_is_an_error_and_is_not_overwritten():
+    store_file().parent.mkdir(parents=True, exist_ok=True)
+    store_file().write_text("{not json")
+    for action in (
+        lambda: credentials.get(DNS),
+        lambda: credentials.store(DNS, "qk_x"),
+        lambda: credentials.delete(DNS),
+    ):
+        with pytest.raises(errors.CredentialStoreError):
+            action()
+    assert store_file().read_text() == "{not json"
 
 
 def test_public_aliases_match_internal_names():
@@ -110,197 +178,191 @@ def test_public_aliases_match_internal_names():
     assert credentials.list is credentials.catalog_list
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="POSIX permission bits do not exist on Windows (file modes are ACLs)",
-)
-def test_file_mode_600(tmp_path, monkeypatch):
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    credentials.set("nightly.quilttest.com", "qk_value")
-    cred_file = tmp_path / "credentials.json"
-    assert cred_file.exists()
-    mode = oct(cred_file.stat().st_mode)
-    assert mode.endswith("600"), f"Expected 0600 mode, got {mode}"
-
-
-def test_legacy_username_secret_entry_ignored(tmp_path, monkeypatch):
-    """Old {username, secret} entries are not surfaced as API-key entries."""
-    _mock_no_keyring(monkeypatch)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    import json
-
-    path = tmp_path / "credentials.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"old.example.com": {"username": "u", "secret": "s"}}))
-
-    assert credentials.get("old.example.com") is None
-    assert not credentials.has_credentials("old.example.com")
-    assert credentials.catalog_list() == []
-
-
 # ---------------------------------------------------------------------------
-# Index-backed list (keyring path)
+# The keyring, when there is one
 # ---------------------------------------------------------------------------
 
 
-def test_keyring_list_via_index(tmp_path, monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: True)
+def test_the_keyring_is_preferred(keyring):
+    credentials.store(DNS, "qk_abc", name="laptop")
+    assert json.loads(keyring.entries[("quiltx", DNS)]) == {
+        "api_key": "qk_abc",
+        "name": "laptop",
+        "expires_at": None,
+    }
+    assert json.loads(store_file("credentials_index.json").read_text()) == [DNS]
+    assert not store_file().exists() or DNS not in json.loads(store_file().read_text())
+    assert credentials.get(DNS)["api_key"] == "qk_abc"
+
+
+def test_a_keyring_save_drops_the_file_copy(monkeypatch, keyring):
+    monkeypatch.setattr(credentials, "keyring_backend", lambda: None)
+    credentials.store(DNS, "qk_file")
+    monkeypatch.setattr(credentials, "keyring_backend", lambda: keyring)
+    credentials.store(DNS, "qk_keyring")
+    assert DNS not in json.loads(store_file().read_text())
+    assert credentials.get(DNS)["api_key"] == "qk_keyring"
+
+
+def test_a_keyring_key_out_of_reach_is_an_error(monkeypatch, keyring):
+    credentials.store(DNS, "qk_abc")
+    monkeypatch.setattr(credentials, "keyring_backend", lambda: None)
+    with pytest.raises(errors.CredentialStoreError, match="no keyring is available"):
+        credentials.get(DNS)
+    # Listed all the same, and shown as unreadable.
+    assert credentials.catalog_list() == [(DNS, None)]
+    assert credentials.has_credentials(DNS)
+    assert not credentials.has_credentials("other.example.com")
+
+
+def test_commands_report_a_keyring_key_out_of_reach(monkeypatch, keyring, capsys):
+    from quiltx.auth import registry
+    from quiltx.tools.catalog import api_key, forget, login
+
+    credentials.store(DNS, "qk_abc")
+    monkeypatch.setattr(credentials, "keyring_backend", lambda: None)
     monkeypatch.setattr(
-        credentials, "_index_path", lambda: tmp_path / "credentials_index.json"
+        registry,
+        "bootstrap_api_key",
+        lambda *_a, **_k: {"secret": "qk_new", "name": "n", "expires_at": None},
+    )
+    monkeypatch.setattr(registry, "validate_api_key", lambda *_a, **_k: None)
+    argv = ["--catalog", DNS, "--username", "u", "--password", "p"]
+
+    assert forget.main([DNS]) == 1
+    assert api_key.main(["--catalog", DNS]) == 1
+    assert login.main(argv + ["--key-name", "laptop"]) == 1
+    assert login.main(["--catalog", DNS, "--api-key", "qk_pasted"]) == 1
+    err = capsys.readouterr().err
+    assert err.count("no keyring is available") == 4
+    assert "Minted API key 'laptop'" in err and "qk_new" not in err
+
+
+def test_keyring_failures_are_store_errors(monkeypatch, keyring):
+    def boom(*_args):
+        raise RuntimeError("keyring is on fire")
+
+    monkeypatch.setattr(keyring, "get", boom)
+    monkeypatch.setattr(keyring, "set", boom)
+    with pytest.raises(errors.CredentialStoreError, match="keyring is on fire"):
+        credentials.get(DNS)
+    with pytest.raises(errors.CredentialStoreError, match="keyring is on fire"):
+        credentials.store(DNS, "qk_x")
+
+
+def use_real_keyring_package(monkeypatch) -> None:
+    """Undo the autouse fixture's "no keyring", keeping its temporary store."""
+    monkeypatch.setattr(
+        credentials, "keyring_backend", functools.lru_cache(_REAL_BACKEND.__wrapped__)
     )
 
-    stored: dict[str, str] = {}
 
-    def fake_get_password(service, key):
-        return stored.get(key)
+def test_the_keyring_package_adapter(monkeypatch):
+    import keyring
+    from keyring.backend import KeyringBackend
+    from keyring.errors import PasswordDeleteError
 
-    def fake_set_password(service, key, value):
-        stored[key] = value
+    class Memory(KeyringBackend):
+        priority = 1
+        entries: dict[tuple[str, str], str] = {}
 
-    def fake_delete_password(service, key):
-        stored.pop(key, None)
+        def get_password(self, service, username):
+            return self.entries.get((service, username))
 
-    with (
-        patch("keyring.get_password", fake_get_password),
-        patch("keyring.set_password", fake_set_password),
-        patch("keyring.delete_password", fake_delete_password),
-    ):
-        credentials.set("x.example.com", "qk_x")
-        entries = credentials.catalog_list()
-        assert any(e[0] == "x.example.com" for e in entries)
+        def set_password(self, service, username, password):
+            self.entries[(service, username)] = password
 
-        credentials.delete("x.example.com")
-        entries = credentials.catalog_list()
-        assert not any(e[0] == "x.example.com" for e in entries)
+        def delete_password(self, service, username):
+            if self.entries.pop((service, username), None) is None:
+                raise PasswordDeleteError("missing")
+
+    previous = keyring.get_keyring()
+    use_real_keyring_package(monkeypatch)
+    try:
+        keyring.set_keyring(Memory())
+        credentials.store(DNS, "qk_abc")
+        assert ("quiltx", DNS) in Memory.entries
+        assert credentials.get(DNS)["api_key"] == "qk_abc"
+        credentials.delete(DNS)
+        assert Memory.entries == {}
+        # An indexed key whose keyring entry is already gone still removes.
+        credentials.store(DNS, "qk_abc")
+        Memory.entries.clear()
+        credentials.delete(DNS)
+        assert credentials.catalog_list() == []
+    finally:
+        keyring.set_keyring(previous)
 
 
-# ---------------------------------------------------------------------------
-# Fail backend, corrupt entries, and facade edge cases
-# ---------------------------------------------------------------------------
-
-
-def test_fail_backend_falls_back_to_the_file(tmp_path, monkeypatch, capfd):
+def test_a_fail_backend_means_the_file(monkeypatch):
     import keyring
     from keyring.backends.fail import Keyring as FailKeyring
 
     previous = keyring.get_keyring()
-    credentials._keyring_available.cache_clear()
-    _use_tmp_fallback(monkeypatch, tmp_path)
+    use_real_keyring_package(monkeypatch)
     try:
         keyring.set_keyring(FailKeyring())
-        credentials._keyring_available.cache_clear()
-        assert type(keyring.get_keyring()).__module__ == "keyring.backends.fail"
-        assert credentials._keyring_available() is False
-        credentials.store("x.example.com", "qk_x")
-        path = tmp_path / "credentials.json"
-        assert path.exists()
-        assert credentials.get("x.example.com")["api_key"] == "qk_x"
-        assert "No system keyring backend found" in capfd.readouterr().err
+        assert credentials.keyring_backend() is None
+        credentials.store(DNS, "qk_x")
+        assert DNS in json.loads(store_file().read_text())
     finally:
         keyring.set_keyring(previous)
-        credentials._keyring_available.cache_clear()
 
 
-def test_keyring_exceptions_pass_through_the_facade(tmp_path, monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: True)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-
-    def boom(*_args, **_kwargs):
-        raise RuntimeError("keyring is on fire")
-
-    with (
-        patch("keyring.get_password", boom),
-        patch("keyring.set_password", boom),
-        patch("keyring.delete_password", boom),
-    ):
-        with pytest.raises(RuntimeError, match="keyring is on fire"):
-            credentials.get("x.example.com")
-        with pytest.raises(RuntimeError, match="keyring is on fire"):
-            credentials.store("x.example.com", "qk_x")
-        with pytest.raises(RuntimeError, match="keyring is on fire"):
-            credentials.delete("x.example.com")
-        (tmp_path / "credentials_index.json").write_text('["x.example.com"]')
-        with pytest.raises(RuntimeError, match="keyring is on fire"):
-            credentials.catalog_list()
+# ---------------------------------------------------------------------------
+# Writes
+# ---------------------------------------------------------------------------
 
 
-def test_catalog_list_skips_a_corrupt_entry(tmp_path, monkeypatch, capfd):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: True)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-    stored: dict[tuple[str, str], str] = {}
-
-    def fake_get(service, username):
-        return stored.get((service, username))
-
-    def fake_set(service, username, value):
-        stored[(service, username)] = value
-
-    def fake_delete(service, username):
-        stored.pop((service, username), None)
-
-    with (
-        patch("keyring.get_password", fake_get),
-        patch("keyring.set_password", fake_set),
-        patch("keyring.delete_password", fake_delete),
-    ):
-        credentials.store("good.example.com", "qk_good")
-        stored[("quiltx", "bad.example.com")] = "not-json"
-        from quiltx.auth import _native
-
-        _native.add_to_index(tmp_path / "credentials_index.json", "bad.example.com")
-        listed = credentials.catalog_list()
-        assert [dns for dns, _ in listed] == ["good.example.com"]
-        err = capfd.readouterr().err
-        assert "bad.example.com" in err
-        assert "skipping corrupt keyring entry" in err
+def test_concurrent_writers_lose_no_key():
+    script = (
+        "import sys\n"
+        "from quiltx.auth import store\n"
+        "store.keyring_backend = lambda: None\n"
+        "store._FILE_FALLBACK_WARNED = True\n"
+        "for i in range(10):\n"
+        "    store.store(f'w{sys.argv[1]}-{i}.example.com', f'qk_{sys.argv[1]}_{i}')\n"
+    )
+    env = {**os.environ, "QUILT_AUTH_DIR": str(credentials.store_dir())}
+    writers = [
+        subprocess.Popen([sys.executable, "-c", script, str(n)], env=env)
+        for n in range(6)
+    ]
+    assert [w.wait(timeout=120) for w in writers] == [0] * 6
+    listed = dict(credentials.catalog_list())
+    assert len(listed) == 60
+    assert listed["w3-7.example.com"]["api_key"] == "qk_3_7"
 
 
-def test_store_and_delete_over_a_corrupt_entry(tmp_path, monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: True)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-    stored: dict[tuple[str, str], str] = {("quiltx", "x.example.com"): "not-json"}
-
-    def fake_get(service, username):
-        return stored.get((service, username))
-
-    def fake_set(service, username, value):
-        stored[(service, username)] = value
-
-    def fake_delete(service, username):
-        stored.pop((service, username), None)
-
-    with (
-        patch("keyring.get_password", fake_get),
-        patch("keyring.set_password", fake_set),
-        patch("keyring.delete_password", fake_delete),
-    ):
-        from quiltx.auth import _native
-
-        _native.write_index(tmp_path / "credentials_index.json", ["x.example.com"])
-        credentials.store("x.example.com", "qk_new")
-        assert credentials.get("x.example.com")["api_key"] == "qk_new"
-        stored[("quiltx", "x.example.com")] = "not-json"
-        credentials.delete("x.example.com")
-        assert credentials.get("x.example.com") is None
-        assert ("quiltx", "x.example.com") not in stored
+def test_only_an_explicit_save_writes(monkeypatch, accepting_registry):
+    # Resolving and using a key never stores it.
+    monkeypatch.setenv("QUILT_API_KEY", "qk_env")
+    monkeypatch.setenv("QUILT_REGISTRY_URL", "https://registry.example.com")
+    made = Catalog(catalog_name=DNS, catalog_url=f"https://{DNS}", source="flag")
+    object.__setattr__(made, "_registry_url", "https://registry.example.com")
+    auth.resolve_cli(made, SimpleNamespace(api_key="qk_flag", no_prompt=True))
+    auth.resolve_api(made)
+    made.key_context(SimpleNamespace(api_key="qk_flag", no_prompt=True))
+    assert credentials.catalog_list() == []
+    assert not store_file().exists()
 
 
-def test_missing_entry_versus_no_api_key(tmp_path, monkeypatch):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: True)
-    _use_tmp_fallback(monkeypatch, tmp_path)
-    stored: dict[tuple[str, str], str] = {
-        ("quiltx", "no-key.example.com"): '{"name": "orphan"}',
-    }
+# ---------------------------------------------------------------------------
+# Expiry
+# ---------------------------------------------------------------------------
 
-    def fake_get(service, username):
-        return stored.get((service, username))
 
-    with patch("keyring.get_password", fake_get):
-        assert credentials.get("missing.example.com") is None
-        assert credentials.get("no-key.example.com") is None
-        with pytest.raises(ValueError, match="not valid JSON"):
-            stored[("quiltx", "bad.example.com")] = "not-json"
-            credentials.get("bad.example.com")
+@pytest.mark.parametrize(
+    "value, epoch",
+    [
+        ("2027-05-04T00:00:00Z", 1809388800),
+        ("2027-05-04T00:00:00+00:00", 1809388800),
+        ("2027-05-04T00:00:00", 1809388800),
+        ("soon", None),
+        ("", None),
+        (None, None),
+        (1809388800, None),
+    ],
+)
+def test_expiry_epoch(value, epoch):
+    assert credentials.expiry_epoch(value) == epoch

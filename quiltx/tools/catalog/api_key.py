@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from quiltx.auth import store as credentials
+from quiltx.auth.errors import CredentialStoreError
 from quiltx.cli_common import add_catalog_args
 from quiltx.identity import build_catalog_url, normalize_dns
 from quiltx.tools.catalog import login as login_cmd
@@ -25,8 +26,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Allow http:// transport to localhost for testing local catalog "
-            "builds. Refused for any non-localhost target. Never persisted."
+            "Allow plain http to a literal loopback catalog, such as "
+            "http://127.0.0.1:3000, for testing local catalog builds. "
+            "localhost is refused. Never persisted."
         ),
     )
     parser.add_argument(
@@ -88,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if not args.new:
-        stored = credentials.get(dns)
+        try:
+            stored = credentials.get(dns)
+        except CredentialStoreError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         if stored is not None:
             print(stored["api_key"])
             return 0
@@ -108,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             no_prompt=args.no_prompt,
             key_name=args.key_name,
             expires_in_days=args.expires_in_days,
+            insecure=args.insecure,
         )
     except login_cmd.LoginError as exc:
         print(f"Error: {exc}", file=sys.stderr)

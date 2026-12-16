@@ -308,12 +308,16 @@ Functions for catalog configuration and credentials. Use `from quiltx.config imp
 
 All catalog authentication lives in the `quiltx/auth/` subpackage: `resolve`
 (the API-key resolver; its public names are re-exported from `quiltx.auth`),
-`store` (OS keyring / 0600 file fallback), `registry` (HTTP to a catalog's
-registry; never imports quilt3), `session` (registry-issued STS credentials; the
-only auth module that imports quilt3) and `_native` (the only importer of the
-Rust extension). `quiltx.credentials` and `quiltx.quilt_auth` are aliases of
-`store` and `registry` for external importers; in-repo code and tests import
-from `quiltx.auth`. `quilt3_facade` re-exports the `session` names.
+`store` (quilt-auth's key store, at QuiltX's own locations, and its keyring
+backend), `registry` (discovery, sign-in, minting and validation against a
+catalog's registry), `session` (a botocore session whose credentials are vended
+from an explicit API key), `errors` (one exception per failure state),
+`transport` (the HTTP executor, which never follows a redirect) and `_native`
+(the only importer of the Rust extension). No auth module imports quilt3;
+`quiltx.quilt3_facade` binds quilt3 for the admin API only.
+`quiltx.credentials` and `quiltx.quilt_auth` are aliases of `store` and
+`registry` for external importers; in-repo code and tests import from
+`quiltx.auth`.
 
 ### Rust extension (`quiltx._core`)
 
@@ -322,43 +326,37 @@ platform for every CPython 3.10+. It is **required**: `quiltx.auth._native` (the
 imports it, and `quiltx.identity` and `quiltx.auth.store` go through that, so every CLI
 command needs it and a missing extension fails at import with a message saying how to build it.
 
-What lives in Rust (`rust/src/`):
+The authentication protocol, the key store and the selection ladder are the
+`quilt-auth` crate, and the crate builds requests and parses answers and never sends
+anything itself, so this crate only binds it to Python (`rust/src/`):
 
-- `dns` and `paths`: no longer files here. They live in the `quilt-auth` crate in
-  [quiltdata/quilt-rs](https://github.com/quiltdata/quilt-rs) (`quilt-auth/`), which
-  quilt-rs shares, and are re-exported from `lib.rs` (a git dependency pinned by commit
-  in `rust/Cargo.toml`; re-pin it to the commit on quilt-rs `main`). `dns` is
-  `normalize_dns(value, insecure)`, the catalog-name normalizer behind
-  `quiltx.identity.normalize_dns`, with the exact error messages of the Python it replaced;
-  `paths` is the credential store's directory (the `platformdirs.user_data_path("quiltx")`
-  rules), `credentials.json`, `credentials_index.json`, and the keyring `(service, username)`
-  for a catalog, used by `quiltx.auth.store`. Change their behavior in quilt-rs, together
-  with the parity table in `tests/test_core_parity.py`.
-- `store.rs`: the 0600 `credentials.json` fallback, the index file, and the public
-  get/store/delete/list (OS keyring via the Python `keyring` package, or the file fallback).
-- `registry.rs`: resolve the catalog's registry URL, log in, mint a `qk_` API key,
-  and validate one. HTTP is injectable; production uses the Python `urllib` helpers.
-- `session.rs`: `GET /api/auth/get_credentials` and the STS payload mapping. HTTP is injectable; production uses the Python helper in `quiltx.auth.session` (quilt3's authenticated session). STS is never written to disk. Botocore wrapping and the ambient-chain refusal stay in Python.
-- `resolve.rs`: the non-interactive API-key ladder. Prompts, flags, and `mint_api_key` stay in Python.
-- `core_version()` and `ping()`, the original smoke functions.
+- `protocol.rs`: catalog identity, registry discovery, sign-in, minting,
+  validation and credential vending (`KeyContext`). Each request is sent by
+  `quiltx.auth.transport.execute`, which never follows a redirect and reports the
+  status and final URL. A crate error becomes the `quiltx.auth.errors` class with
+  the same code.
+- `store.rs`: the store and its paths (`QUILT_AUTH_DIR`, else
+  `platformdirs.user_data_path("quiltx")`), with the `keyring`
+  package injected from `quiltx.auth.store` as the keyring backend, and the
+  crate's selection ladder.
+- `python.rs`: the extension module, with `core_version()` and `ping()`.
 
-`tests/oracle.py` keeps the replaced Python verbatim and `tests/test_core_parity.py` runs
-oracle and Rust on the same inputs (tables, a seeded random walk, the machine's own
-`platformdirs`, and byte-for-byte credential-file writes); change Rust
-behaviour only together with that table. After editing Rust,
-rebuild the extension into the venv with `uv sync --reinstall-package quiltx`.
-`./poe test` and `cargo test --locked` (in `rust/`) cover it.
+Change protocol, store or ladder behavior in `quilt-auth`, not here. Auto
+mode's order and fall-through are the constants at the top of
+`quiltx/auth/resolve.py`, as Ernest ruled them in quilt-specs#364; the README
+says what they are.
+`tests/test_store_paths.py` compares the store's directory with `platformdirs`
+on the machine running the test. After editing Rust, rebuild the extension into
+the venv with `uv sync --reinstall-package quiltx`. `./poe test` and
+`cargo test --locked` (in `rust/`) cover it.
 
-The crate's `python` cargo feature (on by default) holds PyO3 and the modules that
-still call into Python: `registry`, `resolve`, `session`, `store`, and the extension
-module in `python.rs`. With `--no-default-features` only `dns` and `paths` (from
-`quilt-auth`) are built, with no PyO3, which is what a Rust consumer such as quilt-rs depends on. Check that
-build with `cargo test --locked --no-default-features` and
-`cargo clippy --locked --all-targets --no-default-features -- -D warnings` (in
-`rust/`); CI runs both, and a CI step fails if `pyo3` shows up in
-`cargo tree --no-default-features`. New code in `dns` or `paths` must not import
-PyO3; put anything that needs Python behind `#[cfg(feature = "python")]`. Set `pyo3/extension-module`
-only through `[tool.maturin] features` so `cargo test` can still link.
+Everything here is behind the crate's `python` cargo feature (on by default);
+with `--no-default-features` the crate builds empty, with no PyO3. CI checks
+that build with `cargo test --locked --no-default-features` and
+`cargo clippy --locked --all-targets --no-default-features -- -D warnings`, and
+fails if `pyo3` shows up in `cargo tree --no-default-features`. Set
+`pyo3/extension-module` only through `[tool.maturin] features` so `cargo test`
+can still link.
 
 ## Publishing Releases
 

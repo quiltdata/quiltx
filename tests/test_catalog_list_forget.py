@@ -9,16 +9,7 @@ from quiltx.tools.catalog import forget as forget_cmd
 from quiltx.tools.catalog import list_ as list_cmd
 
 
-def _setup_no_keyring(monkeypatch, tmp_path):
-    """Use file fallback + tmp_path for all credential storage."""
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: False)
-    monkeypatch.setattr(
-        credentials, "_fallback_path", lambda: tmp_path / "credentials.json"
-    )
-    monkeypatch.setattr(
-        credentials, "_index_path", lambda: tmp_path / "credentials_index.json"
-    )
-    monkeypatch.setattr(credentials, "_FILE_FALLBACK_WARNED", False)
+def _tmp_userconfig(monkeypatch, tmp_path):
     monkeypatch.setattr(userconfig, "_config_path", lambda: tmp_path / "config.json")
 
 
@@ -29,7 +20,7 @@ def _setup_no_keyring(monkeypatch, tmp_path):
 
 def test_list_empty(tmp_path, monkeypatch, capsys):
     """Empty list shows 'No catalogs known'."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     result = list_cmd.main([])
     assert result == 0
     captured = capsys.readouterr()
@@ -38,7 +29,7 @@ def test_list_empty(tmp_path, monkeypatch, capsys):
 
 def test_list_shows_entries(tmp_path, monkeypatch, capsys):
     """Stored entries appear in list output without secrets."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     credentials.set("alpha.example.com", "qk_alpha", name="alice-key")
     credentials.set("beta.example.com", "qk_beta")
 
@@ -63,20 +54,27 @@ def test_list_never_renders_secret_value(tmp_path, monkeypatch, capsys):
     Asserts no substring of the secret leaks into stdout/stderr — covers
     both the 'qk_' prefix path and the post-prefix payload.
     """
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     secret = "qk_" + "S3CR3T" * 8  # 51 chars, distinctive non-prefix tail
     credentials.set(
         "rendered.example.com",
         secret,
         name="ci-runner",
-        expires_at=int(2_000_000_000),  # 2033-05-18, → "ACTIVE"
+        expires_at="2033-05-18T03:33:20Z",  # → "ACTIVE"
     )
-    credentials.set("expired.example.com", "qk_" + "X" * 32, expires_at=1)
+    credentials.set(
+        "expired.example.com", "qk_" + "X" * 32, expires_at="1970-01-01T00:00:01Z"
+    )
     credentials.set("nameless.example.com", "qk_" + "Y" * 32)
 
     result = list_cmd.main([])
     assert result == 0
     captured = capsys.readouterr()
+    rows = {line.split()[0]: line.rstrip() for line in captured.out.splitlines()[1:]}
+    assert "2033-05-18" in rows["rendered.example.com"]
+    assert rows["rendered.example.com"].endswith("ACTIVE")
+    assert rows["expired.example.com"].endswith("EXPIRED")
+    assert rows["nameless.example.com"].endswith("UNKNOWN")
 
     for stream in (captured.out, captured.err):
         # Whole secrets
@@ -96,7 +94,7 @@ def test_list_never_renders_secret_value(tmp_path, monkeypatch, capsys):
 
 def test_forget_removes_entry(tmp_path, monkeypatch, capsys):
     """forget removes the keyring entry and prints confirmation."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     credentials.set("nightly.quilttest.com", "qk_pass")
 
     result = forget_cmd.main(["nightly.quilttest.com"])
@@ -108,7 +106,7 @@ def test_forget_removes_entry(tmp_path, monkeypatch, capsys):
 
 def test_forget_idempotent(tmp_path, monkeypatch, capsys):
     """Forgetting an unknown catalog is idempotent (no error)."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     result = forget_cmd.main(["unknown.example.com"])
     assert result == 0
     captured = capsys.readouterr()
@@ -117,7 +115,7 @@ def test_forget_idempotent(tmp_path, monkeypatch, capsys):
 
 def test_forget_url_normalised(tmp_path, monkeypatch):
     """Full URL is normalised before deletion."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     credentials.set("nightly.quilttest.com", "qk_pass")
 
     result = forget_cmd.main(["https://nightly.quilttest.com/"])
@@ -127,7 +125,7 @@ def test_forget_url_normalised(tmp_path, monkeypatch):
 
 def test_forget_http_rejected(tmp_path, monkeypatch, capsys):
     """http:// identifier is rejected."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     result = forget_cmd.main(["http://nightly.quilttest.com"])
     assert result == 1
     captured = capsys.readouterr()
@@ -136,7 +134,7 @@ def test_forget_http_rejected(tmp_path, monkeypatch, capsys):
 
 def test_forget_does_not_touch_default(tmp_path, monkeypatch):
     """Forgetting the default catalog does NOT auto-elect another."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     credentials.set("nightly.quilttest.com", "qk_pass")
     userconfig.set_default_catalog("nightly.quilttest.com")
 

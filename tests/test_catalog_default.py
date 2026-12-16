@@ -7,15 +7,7 @@ from quiltx.auth import store as credentials
 from quiltx.tools.catalog import default as default_cmd
 
 
-def _setup_no_keyring(monkeypatch, tmp_path):
-    monkeypatch.setattr(credentials, "_keyring_available", lambda: False)
-    monkeypatch.setattr(
-        credentials, "_fallback_path", lambda: tmp_path / "credentials.json"
-    )
-    monkeypatch.setattr(
-        credentials, "_index_path", lambda: tmp_path / "credentials_index.json"
-    )
-    monkeypatch.setattr(credentials, "_FILE_FALLBACK_WARNED", False)
+def _tmp_userconfig(monkeypatch, tmp_path):
     monkeypatch.setattr(userconfig, "_config_path", lambda: tmp_path / "config.json")
 
 
@@ -49,7 +41,7 @@ def test_default_no_arg_shows_current(tmp_path, monkeypatch, capsys):
 
 def test_default_set_dns(tmp_path, monkeypatch, capsys):
     """Passing a known DNS sets the default catalog."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     credentials.set("nightly.quilttest.com", "qk_value")
 
     result = default_cmd.main(["nightly.quilttest.com"])
@@ -61,7 +53,7 @@ def test_default_set_dns(tmp_path, monkeypatch, capsys):
 
 def test_default_set_url_normalised(tmp_path, monkeypatch):
     """A full URL is normalised to DNS before storing."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     credentials.set("nightly.quilttest.com", "qk_value")
 
     result = default_cmd.main(["https://nightly.quilttest.com/"])
@@ -72,7 +64,7 @@ def test_default_set_url_normalised(tmp_path, monkeypatch):
 def test_default_set_unknown_catalog_triggers_login(tmp_path, monkeypatch, capsys):
     """Setting default to an unknown DNS delegates to `catalog login` (B.3:
     auth on first config validates that the catalog is reachable)."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
 
     # Headless with no auth flags: login errors out with exit 2.
     result = default_cmd.main(["--no-prompt", "unknown.example.com"])
@@ -87,11 +79,11 @@ def test_default_set_unknown_catalog_with_api_key_succeeds(
 ):
     """When --api-key is provided for an unknown DNS, the login flow validates
     it against the catalog and stores it; `default` then proceeds."""
-    _setup_no_keyring(monkeypatch, tmp_path)
+    _tmp_userconfig(monkeypatch, tmp_path)
     from quiltx.auth import registry as quilt_auth
 
     monkeypatch.setattr(
-        quilt_auth, "validate_api_key", lambda catalog_url, api_key: None
+        quilt_auth, "validate_api_key", lambda catalog_url, api_key, *, insecure: None
     )
 
     result = default_cmd.main(
@@ -109,7 +101,7 @@ def test_default_set_http_rejected(tmp_path, monkeypatch, capsys):
     result = default_cmd.main(["http://nightly.quilttest.com"])
     assert result == 1
     captured = capsys.readouterr()
-    assert "http://" in captured.err or "not supported" in captured.err
+    assert "plain http is refused" in captured.err
 
 
 def test_default_clear(tmp_path, monkeypatch, capsys):

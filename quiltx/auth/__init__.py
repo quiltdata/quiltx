@@ -1,21 +1,22 @@
 """quiltx authentication: credential resolution, storage and catalog login.
 
 This subpackage holds every piece of quiltx's catalog authentication, split by
-responsibility. It was extracted from flat modules without changing behaviour:
+responsibility. The protocol and the key store are the ``quilt-auth`` crate,
+reached through ``quiltx._core``. No module here imports quilt3.
 
-* :mod:`quiltx.auth.resolve` - the API-key resolver (flag, env, keyring,
-  interactive login). Its public names are re-exported here, so
+* :mod:`quiltx.auth.resolve` - the API-key ladder (flag or ``api_key=``, then
+  auto mode's sources). Its public names are re-exported here, so
   ``from quiltx.auth import resolve_cli`` keeps working.
-* :mod:`quiltx.auth.store` - per-DNS credential storage (OS keyring, with a
-  0600 file fallback). Formerly ``quiltx.credentials``.
-* :mod:`quiltx.auth.registry` - out-of-band HTTP to a catalog's registry
-  (login, token exchange, API-key creation, validation). Formerly
-  ``quiltx.quilt_auth``. It never imports quilt3.
-* :mod:`quiltx.auth.session` - registry-issued STS credentials and the
-  botocore session built from them. The only auth module that imports quilt3.
+* :mod:`quiltx.auth.store` - the key store and its keyring backend.
+  Formerly ``quiltx.credentials``.
+* :mod:`quiltx.auth.registry` - discovery, sign-in, minting and validation
+  against a catalog's registry. Formerly ``quiltx.quilt_auth``.
+* :mod:`quiltx.auth.session` - a botocore session whose credentials are vended
+  from an explicit API key, fresh at each expiry.
+* :mod:`quiltx.auth.errors` - one exception class per failure state.
+* :mod:`quiltx.auth.transport` - the HTTP executor; it never follows a redirect.
 * :mod:`quiltx.auth._native` - the single importer of the compiled
-  ``quiltx._core`` extension, which is required: catalog-name normalization and the
-  credential store and registry HTTP come from it.
+  ``quiltx._core`` extension, which is required.
 
 ``quiltx.credentials`` and ``quiltx.quilt_auth`` remain as aliases of
 ``store`` and ``registry`` for external importers; new code should import from

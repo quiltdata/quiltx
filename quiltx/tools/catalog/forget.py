@@ -22,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     from quiltx.auth import store as credentials
+    from quiltx.auth.errors import CredentialStoreError
 
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -32,7 +33,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    credentials.delete(dns)
+    try:
+        credentials.delete(dns)
+    except CredentialStoreError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     print(f"Forgot {dns}.")
     return 0
 
