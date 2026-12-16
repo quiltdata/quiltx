@@ -7,6 +7,7 @@ use std::fmt;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::{PyTraverseError, PyVisit};
 use quilt_auth::{Class, Failure, Notice, Source, Step, Walk};
 
 /// Each source and its Python name.
@@ -40,12 +41,12 @@ pub(crate) fn auto_order() -> Vec<&'static str> {
     Source::AUTO.into_iter().map(name).collect()
 }
 
-/// A Python exception a source failed with, kept so that the one reported
-/// is raised as it was.
+/// A Python exception a source failed with. The exception itself is in
+/// `PyWalk::raised`, at `index`.
 struct Raised {
     class: Class,
     message: String,
-    exception: Py<PyAny>,
+    index: usize,
 }
 
 impl Failure for Raised {
@@ -69,6 +70,11 @@ fn lines(notices: &[Notice], catalog: &str) -> Vec<String> {
 pub(crate) struct PyWalk {
     walk: Walk<Raised>,
     catalog: String,
+    /// The exceptions the sources raised, kept so that the one reported is
+    /// raised as it was. They are held here, not inside the walk, so that
+    /// Python's garbage collector can see them: each one's traceback points
+    /// at the frame that holds this walk.
+    raised: Vec<Py<PyAny>>,
 }
 
 #[pymethods]
@@ -87,7 +93,11 @@ impl PyWalk {
                 .collect::<PyResult<_>>()?;
             Walk::auto(&offered)
         };
-        Ok(Self { walk, catalog })
+        Ok(Self {
+            walk,
+            catalog,
+            raised: Vec::new(),
+        })
     }
 
     /// `(source, notices, None)` to try `source` after printing `notices`,
@@ -101,7 +111,9 @@ impl PyWalk {
             Step::Stop { error, notices } => (
                 None,
                 lines(&notices, &self.catalog),
-                error.map(|raised| raised.exception.clone_ref(py)),
+                error
+                    .and_then(|raised| self.raised.get(raised.index))
+                    .map(|exception| exception.clone_ref(py)),
             ),
         }
     }
@@ -118,10 +130,12 @@ impl PyWalk {
             .getattr("code")
             .and_then(|code| code.extract::<String>())
             .unwrap_or_default();
+        let message = exception.str()?.to_string();
+        self.raised.push(exception.clone().unbind());
         self.walk.failed(Raised {
             class: Class::for_code(&code),
-            message: exception.str()?.to_string(),
-            exception: exception.clone().unbind(),
+            message,
+            index: self.raised.len() - 1,
         });
         Ok(())
     }
@@ -130,5 +144,13 @@ impl PyWalk {
     /// the notices to print.
     fn used(&mut self) -> Vec<String> {
         lines(&self.walk.used(), &self.catalog)
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.raised.iter().try_for_each(|raised| visit.call(raised))
+    }
+
+    fn __clear__(&mut self) {
+        self.raised.clear();
     }
 }
