@@ -60,7 +60,7 @@ impl fmt::Display for Raised {
     }
 }
 
-fn lines(notices: &[Notice<Raised>], catalog: &str) -> Vec<String> {
+fn lines(notices: &[Notice], catalog: &str) -> Vec<String> {
     notices.iter().map(|n| n.for_catalog(catalog)).collect()
 }
 
