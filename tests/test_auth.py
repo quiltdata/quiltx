@@ -201,12 +201,13 @@ def test_an_explicit_key_does_not_read_the_store(monkeypatch):
     assert auth.resolve_api(catalog(), api_key="qk_kw") == ("qk_kw", "flag")
 
 
-def test_the_store_is_read_before_the_env_key(monkeypatch):
+def test_an_unreadable_store_is_skipped_for_the_env_key(monkeypatch, capsys):
     bind_env(monkeypatch)
     corrupt_store()
-    with pytest.raises(errors.CredentialStoreError):
-        auth.resolve_api(catalog())
-    assert auth.resolve_api(catalog(), skip_keyring=True) == ("qk_env", "env")
+    assert auth.resolve_api(catalog()) == ("qk_env", "env")
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping the stored API key") == 1
+    assert "using QUILT_API_KEY instead" in err
 
 
 # ---------------------------------------------------------------------------
@@ -246,20 +247,82 @@ def test_a_rejected_stored_key_falls_through_to_the_env_key(monkeypatch, capsys)
     assert "qk_secret_stored_key" not in err
 
 
-def test_a_rejected_key_never_starts_the_login(monkeypatch, capsys):
+def test_a_rejected_stored_key_starts_the_login_on_a_terminal(monkeypatch, capsys):
+    from quiltx.tools.catalog import login as login_tool
+
+    credentials.store(DNS, "qk_secret_stored_key")
+    warned_before_login = []
+
+    def bootstrap(*_a, **_kw):
+        warned_before_login.append(capsys.readouterr().err)
+        return {"secret": "qk_minted", "expires_at": "2027-05-04T00:00:00Z"}
+
+    monkeypatch.setattr(login_tool, "_bootstrap_from_browser", bootstrap)
+    acquire = rejecting("qk_secret_stored_key")
+    with patch("sys.stdin.isatty", return_value=True):
+        result = auth.resolve_cli(catalog(), cli_args(), acquire=acquire)
+    assert result == ("qk_minted", "auth-flow")
+    assert credentials.get(DNS)["api_key"] == "qk_minted"
+    (said,) = warned_before_login
+    assert said.count("WARNING: skipping the stored API key") == 1
+    assert "using the interactive login instead" in said
+    assert "qk_secret_stored_key" not in said
+    assert "WARNING: skipping" not in capsys.readouterr().err
+
+
+def test_every_rejected_key_is_tried_before_the_login(monkeypatch, capsys):
+    bind_env(monkeypatch)
     credentials.store(DNS, "qk_stored")
     fake_login(monkeypatch)
+    tried = []
+
+    def acquire(key):
+        tried.append(key)
+        rejecting("qk_stored", "qk_env")(key)
+
     with patch("sys.stdin.isatty", return_value=True):
+        result = auth.resolve_cli(catalog(), cli_args(), acquire=acquire)
+    assert result == ("qk_minted", "auth-flow")
+    assert tried == ["qk_stored", "qk_env", "qk_minted"]
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping") == 2
+
+
+@pytest.mark.parametrize("no_prompt", [True, False])
+def test_a_rejected_key_without_a_login_is_the_error(monkeypatch, capsys, no_prompt):
+    credentials.store(DNS, "qk_stored")
+    fake_login(monkeypatch)
+    with patch("sys.stdin.isatty", return_value=not no_prompt):
         with pytest.raises(errors.ApiKeyRejected):
-            auth.resolve_cli(catalog(), cli_args(), acquire=rejecting("qk_stored"))
+            auth.resolve_cli(
+                catalog(), cli_args(no_prompt=True), acquire=rejecting("qk_stored")
+            )
     assert credentials.get(DNS)["api_key"] == "qk_stored"
     assert "WARNING: skipping" not in capsys.readouterr().err
 
 
-def test_an_unreadable_store_ends_the_command(capsys):
+def test_a_failed_login_after_a_rejected_key_is_the_error(monkeypatch, capsys):
+    from quiltx.tools.catalog import login as login_tool
+
+    def fake_mint(*_a, **_kw):
+        raise login_tool.LoginError("No code provided.")
+
+    monkeypatch.setattr(login_tool, "mint_api_key", fake_mint)
+    credentials.store(DNS, "qk_stored")
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(auth.CredentialError, match="No code provided"):
+            auth.resolve_cli(catalog(), cli_args(), acquire=rejecting("qk_stored"))
+    assert credentials.get(DNS)["api_key"] == "qk_stored"
+    assert capsys.readouterr().err.count("WARNING: skipping the stored API key") == 1
+
+
+def test_an_unreadable_store_alone_ends_the_command(monkeypatch, capsys):
+    """The login would have to write to the store that cannot be read."""
     corrupt_store()
-    with pytest.raises(errors.CredentialStoreError):
-        auth.resolve_cli(catalog(), cli_args(no_prompt=True), acquire=rejecting())
+    fake_login(monkeypatch)
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(errors.CredentialStoreError):
+            auth.resolve_cli(catalog(), cli_args(), acquire=rejecting())
     assert "WARNING: skipping" not in capsys.readouterr().err
 
 
@@ -283,25 +346,6 @@ def test_a_key_minted_into_an_unwritable_store_is_reported(monkeypatch, capsys):
     assert "qk_orphan" not in str(raised.value) + capsys.readouterr().err
 
 
-def test_a_rejected_minted_key_leaves_the_stored_key(monkeypatch, capsys):
-    credentials.store(DNS, "qk_stored")
-    fake_login(monkeypatch, secret="qk_minted")
-    tried = []
-
-    def acquire(key):
-        tried.append(key)
-        rejecting("qk_minted")(key)
-
-    with patch("sys.stdin.isatty", return_value=True):
-        with pytest.raises(errors.ApiKeyRejected) as raised:
-            auth.resolve_cli(catalog(), cli_args(), skip_keyring=True, acquire=acquire)
-    assert tried == ["qk_minted"]
-    assert credentials.get(DNS)["api_key"] == "qk_stored"
-    said = str(raised.value) + capsys.readouterr().err
-    assert "Revoke it" in said
-    assert "qk_minted" not in said
-
-
 def test_an_explicit_key_is_never_skipped_for_the_login(monkeypatch):
     fake_login(monkeypatch)
     with patch("sys.stdin.isatty", return_value=True):
@@ -311,21 +355,38 @@ def test_an_explicit_key_is_never_skipped_for_the_login(monkeypatch):
             )
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        errors.RegistryFailure("the registry answered 503"),
-        errors.RegistryUnreachable("could not reach the registry"),
-        errors.InvalidRegistryResponse("not a registry answer"),
-        errors.NoRole("the user has no role"),
-        errors.CredentialStoreError("the store is unreadable"),
-    ],
-    ids=lambda e: e.code,
-)
-@pytest.mark.parametrize("source", ["keyring", "env", "auth-flow"])
-def test_only_a_rejected_key_is_skipped(monkeypatch, capsys, failure, source):
-    """A transient or other failure ends the command; it never changes who acts."""
-    if source != "auth-flow":
+FAILURES = [
+    errors.RegistryFailure("the registry answered 503"),
+    errors.RegistryUnreachable("could not reach the registry"),
+    errors.InvalidRegistryResponse("not a registry answer"),
+    errors.NoRole("the user has no role"),
+    errors.CredentialStoreError("the store is unreadable"),
+]
+
+
+@pytest.mark.parametrize("failure", FAILURES, ids=lambda e: e.code)
+def test_any_failure_of_a_key_is_skipped_for_the_next_key(monkeypatch, capsys, failure):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    tried = []
+
+    def acquire(api_key: str) -> None:
+        tried.append(api_key)
+        if api_key == "qk_stored":
+            raise failure
+
+    assert auth.resolve_api(catalog(), acquire=acquire) == ("qk_env", "env")
+    assert tried == ["qk_stored", "qk_env"]
+    err = capsys.readouterr().err
+    assert err.count("WARNING: skipping the stored API key") == 1
+    assert "using QUILT_API_KEY instead" in err
+
+
+@pytest.mark.parametrize("failure", FAILURES, ids=lambda e: e.code)
+@pytest.mark.parametrize("source", ["keyring", "env"])
+def test_the_login_follows_only_a_rejected_key(monkeypatch, capsys, failure, source):
+    """A login cannot repair a store or a registry, so it is not offered."""
+    if source == "env":
         bind_env(monkeypatch)
     credentials.store(DNS, "qk_stored")
     fake_login(monkeypatch)
@@ -336,26 +397,66 @@ def test_only_a_rejected_key_is_skipped(monkeypatch, capsys, failure, source):
         raise failure
 
     with patch("sys.stdin.isatty", return_value=True):
-        with pytest.raises(type(failure)) as raised:
+        with pytest.raises(type(failure)):
             auth.resolve_cli(
-                catalog(),
-                cli_args(),
-                skip_keyring=source != "keyring",
-                acquire=acquire,
+                catalog(), cli_args(), skip_keyring=source != "keyring", acquire=acquire
             )
-    first = {"keyring": "qk_stored", "env": "qk_env", "auth-flow": "qk_minted"}
-    assert tried == [first[source]]
+    assert tried == [{"keyring": "qk_stored", "env": "qk_env"}[source]]
     assert credentials.get(DNS)["api_key"] == "qk_stored"
-    err = capsys.readouterr().err
-    assert "WARNING: skipping" not in err
-    if source == "auth-flow":
-        assert "Revoke it" in str(raised.value) + err
-        assert "qk_minted" not in str(raised.value) + err
+    assert "WARNING: skipping" not in capsys.readouterr().err
 
 
-def test_a_failure_after_a_skipped_source_is_raised_with_the_skip_warned(
-    monkeypatch, capsys
+@pytest.mark.parametrize(
+    "failure",
+    [*FAILURES, errors.ApiKeyRejected("the registry rejected the API key")],
+    ids=lambda e: e.code,
+)
+def test_a_failed_login_ends_the_command(monkeypatch, capsys, failure):
+    credentials.store(DNS, "qk_stored")
+    fake_login(monkeypatch)
+    tried = []
+
+    def acquire(api_key: str) -> None:
+        tried.append(api_key)
+        raise failure
+
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(type(failure)) as raised:
+            auth.resolve_cli(catalog(), cli_args(), skip_keyring=True, acquire=acquire)
+    assert tried == ["qk_minted"]
+    assert credentials.get(DNS)["api_key"] == "qk_stored"
+    said = str(raised.value) + capsys.readouterr().err
+    assert "WARNING: skipping" not in said
+    assert "Revoke it" in said
+    assert "qk_minted" not in said
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        errors.InvalidRegistryEndpoint("the registry URL is not allowed"),
+        errors.InvalidInput("the key is blank"),
+    ],
+    ids=lambda e: e.code,
+)
+def test_a_failure_of_the_catalog_or_the_input_is_never_skipped(
+    monkeypatch, capsys, failure
 ):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_stored")
+    tried = []
+
+    def acquire(api_key: str) -> None:
+        tried.append(api_key)
+        raise failure
+
+    with pytest.raises(type(failure)):
+        auth.resolve_api(catalog(), acquire=acquire)
+    assert tried == ["qk_stored"]
+    assert "WARNING: skipping" not in capsys.readouterr().err
+
+
+def test_when_every_source_fails_the_first_failure_is_the_error(monkeypatch, capsys):
     bind_env(monkeypatch)
     credentials.store(DNS, "qk_stored")
 
@@ -364,11 +465,11 @@ def test_a_failure_after_a_skipped_source_is_raised_with_the_skip_warned(
             raise errors.ApiKeyRejected("the registry rejected the API key")
         raise errors.RegistryFailure("the registry answered 503")
 
-    with pytest.raises(errors.RegistryFailure):
+    with pytest.raises(errors.ApiKeyRejected):
         auth.resolve_api(catalog(), acquire=acquire)
     err = capsys.readouterr().err
-    assert err.count("WARNING: skipping the stored API key") == 1
-    assert "503" not in err
+    assert err.count("WARNING: skipping") == 1
+    assert "skipping QUILT_API_KEY" in err and "503" in err
 
 
 def test_without_fall_through_the_first_source_wins(monkeypatch):

@@ -1,9 +1,9 @@
 """Select one registry-bound key for an operation.
 
-Only absent or rejected automatic candidates may be skipped before the first
-credential is acquired. After acquisition the identity is fixed. An explicit
-key is never skipped. The README describes the source order and environment
-binding.
+An automatic source that is absent, or fails before the first credential is
+acquired, is skipped for the next. After acquisition the identity is fixed.
+An explicit key is never skipped. The README describes the source order and
+environment binding.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from quiltx.auth import store as credentials
 from quiltx.auth.errors import (
     ApiKeyRejected,
     CatalogAuthError,
+    InvalidInput,
     InvalidRegistryEndpoint,
 )
 
@@ -30,15 +31,14 @@ REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
 
 # Explicit keys bypass the automatic ladder.
 AUTO_ORDER: tuple[CredentialSource, ...] = ("keyring", "env", "auth-flow")
-# A skipped source falls through to the next, with a notice. False: the first
-# present source wins and its failure is the error.
+# A source that fails falls through to the next, with a notice. False: the
+# first present source wins and its failure is the error.
 FALL_THROUGH = True
-# Only these failures skip a source: the registry rejected its key. Every
-# other failure (5xx, unreachable, no role, unreadable store, a failed login)
-# ends the command.
-FALL_THROUGH_ON: tuple[type[Exception], ...] = (ApiKeyRejected,)
-# A failure never reaches these: no key failure mints a key or prompts.
-NEVER_AFTER_FAILURE: tuple[CredentialSource, ...] = ("auth-flow",)
+# These are failures of the catalog or the input, not of a source, so they
+# end the command. So does a failed login.
+NEVER_SKIPPED: tuple[type[Exception], ...] = (InvalidRegistryEndpoint, InvalidInput)
+# The login follows only these: it cannot repair a store or a registry.
+LOGIN_AFTER: tuple[type[Exception], ...] = (ApiKeyRejected,)
 
 
 # Acquires the operation's first credential with a key; raises if it cannot.
@@ -195,10 +195,10 @@ def _resolve(
     """An explicit key alone, else the first auto source that works.
 
     A source fails if finding its key or ``acquire`` (the operation's first
-    credential) raises. A failure in ``FALL_THROUGH_ON`` is skipped with a
-    warning and the next source tried, except those in ``NEVER_AFTER_FAILURE``;
-    any other is raised. If every source is absent or skipped, the first
-    skipped failure is raised.
+    credential) raises. Its failure is skipped with a warning and the next
+    source tried, unless it is in ``NEVER_SKIPPED``. The login is tried only
+    after failures in ``LOGIN_AFTER``, and its own failure is raised. If every
+    source is absent or skipped, the first skipped failure is raised.
     """
     if explicit:
         found = _select(catalog, explicit, "flag")
@@ -219,8 +219,12 @@ def _resolve(
 
     skipped: list[tuple[str, Exception]] = []
     for source, find in sources:
-        if skipped and source in NEVER_AFTER_FAILURE:
-            break
+        if source == "auth-flow" and skipped:
+            if not all(isinstance(exc, LOGIN_AFTER) for _, exc in skipped):
+                break
+            # Say why before the browser opens.
+            _warn_skipped(catalog, skipped, using=_SOURCE_NAMES[source])
+            skipped = []
         try:
             found = find()
             if found is None:
@@ -233,7 +237,11 @@ def _resolve(
             if acquire is not None and source != "auth-flow":
                 acquire(found.api_key)
         except (CatalogAuthError, CredentialError) as exc:
-            if not (FALL_THROUGH and isinstance(exc, FALL_THROUGH_ON)):
+            if (
+                not FALL_THROUGH
+                or source == "auth-flow"
+                or isinstance(exc, NEVER_SKIPPED)
+            ):
                 _warn_skipped(catalog, skipped, raised=exc)
                 raise
             skipped.append((source, exc))
@@ -241,7 +249,7 @@ def _resolve(
         _warn_skipped(catalog, skipped, using=_SOURCE_NAMES[source])
         return found
     if skipped:
-        # Every source failed or none was left that a failure may reach.
+        # Every source failed, or only the login was left and it could not help.
         _warn_skipped(catalog, skipped[1:])
         raise skipped[0][1]
     raise CredentialError(no_key)
