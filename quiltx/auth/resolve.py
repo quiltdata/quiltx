@@ -29,7 +29,7 @@ API_KEY_ENV = "QUILT_API_KEY"
 REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
 
 # Explicit keys bypass the automatic ladder.
-AUTO_ORDER: tuple[CredentialSource, ...] = ("auth-flow", "env", "keyring")
+AUTO_ORDER: tuple[CredentialSource, ...] = ("keyring", "env", "auth-flow")
 # A skipped source falls through to the next, with a notice. False: the first
 # present source wins and its failure is the error.
 FALL_THROUGH = True
@@ -224,7 +224,7 @@ def _resolve(
         try:
             found = find()
             if found is None:
-                if source == "keyring" and login:
+                if source == "keyring" and login and "env" not in finders:
                     print(
                         f"No stored API key for {catalog.catalog_name}.",
                         file=sys.stderr,

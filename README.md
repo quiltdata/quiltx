@@ -51,10 +51,12 @@ as `QUILT_REGISTRY_URL`, and is never sent to any other. Without
 `QUILT_REGISTRY_URL`, quiltx ignores `QUILT_API_KEY` with a warning.
 
 A key passed with `--api-key` (or `api_key=` in Python) is always used alone,
-and is never skipped. Without one, quiltx tries, on a terminal, an interactive
-login (not with `--no-prompt` or `QUILTX_NO_PROMPT`), then `QUILT_API_KEY`, then
-the stored key. A source that is absent is passed over. One whose key the
-registry rejects is skipped with one warning that names the source used instead.
+and is never skipped. Without one, quiltx tries the stored key, then
+`QUILT_API_KEY`, then, on a terminal, an interactive login (not with
+`--no-prompt` or `QUILTX_NO_PROMPT`). A source that is absent is passed over.
+One whose key the registry rejects is skipped with one warning that names the
+source used instead; quiltx does not start a login after a rejected key, so run
+`quiltx catalog login` to replace it.
 Any other failure, such as a registry error, an unreachable registry or a failed
 login, ends the command. If no source works, the first failure is reported. Once
 a key has worked, a later failure ends the command rather than switching to

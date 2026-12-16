@@ -58,7 +58,7 @@ def test_cli_flag_comes_first(monkeypatch):
 ORDERS = [
     pytest.param(AUTO_ORDER, id="shipped"),
     pytest.param(("env", "auth-flow", "keyring"), id="login-before-store"),
-    pytest.param(("keyring", "env", "auth-flow"), id="store-first"),
+    pytest.param(("auth-flow", "env", "keyring"), id="login-first"),
 ]
 
 
@@ -143,7 +143,9 @@ def test_cli_login_mints_a_key_for_the_catalog(monkeypatch):
         checked.append((key, credentials.get(loopback.catalog_name)["api_key"]))
 
     with patch("sys.stdin.isatty", return_value=True):
-        result = auth.resolve_cli(loopback, cli_args(), acquire=acquire)
+        result = auth.resolve_cli(
+            loopback, cli_args(), skip_keyring=True, acquire=acquire
+        )
     assert result == ("qk_minted", "auth-flow")
     assert checked == [("qk_minted", "qk_stored")]
     assert (
@@ -197,8 +199,14 @@ def test_an_explicit_key_does_not_read_the_store(monkeypatch):
     corrupt_store()
     assert auth.resolve_cli(catalog(), cli_args("qk_flag")) == ("qk_flag", "flag")
     assert auth.resolve_api(catalog(), api_key="qk_kw") == ("qk_kw", "flag")
+
+
+def test_the_store_is_read_before_the_env_key(monkeypatch):
     bind_env(monkeypatch)
-    assert auth.resolve_api(catalog()) == ("qk_env", "env")
+    corrupt_store()
+    with pytest.raises(errors.CredentialStoreError):
+        auth.resolve_api(catalog())
+    assert auth.resolve_api(catalog(), skip_keyring=True) == ("qk_env", "env")
 
 
 # ---------------------------------------------------------------------------
@@ -226,16 +234,26 @@ def fake_login(monkeypatch, secret: str = "qk_minted") -> None:
     )
 
 
-def test_a_rejected_env_key_falls_through_to_the_stored_key(monkeypatch, capsys):
-    bind_env(monkeypatch, key="qk_secret_env_key")
-    credentials.store(DNS, "qk_stored")
-    acquire = rejecting("qk_secret_env_key")
-    assert auth.resolve_api(catalog(), acquire=acquire) == ("qk_stored", "keyring")
+def test_a_rejected_stored_key_falls_through_to_the_env_key(monkeypatch, capsys):
+    bind_env(monkeypatch)
+    credentials.store(DNS, "qk_secret_stored_key")
+    acquire = rejecting("qk_secret_stored_key")
+    assert auth.resolve_api(catalog(), acquire=acquire) == ("qk_env", "env")
     err = capsys.readouterr().err
     assert err.count("WARNING: skipping") == 1
-    assert "skipping QUILT_API_KEY" in err and "rejected" in err
-    assert "using the stored API key instead" in err
-    assert "qk_secret_env_key" not in err
+    assert "skipping the stored API key" in err and "rejected" in err
+    assert "using QUILT_API_KEY instead" in err
+    assert "qk_secret_stored_key" not in err
+
+
+def test_a_rejected_key_never_starts_the_login(monkeypatch, capsys):
+    credentials.store(DNS, "qk_stored")
+    fake_login(monkeypatch)
+    with patch("sys.stdin.isatty", return_value=True):
+        with pytest.raises(errors.ApiKeyRejected):
+            auth.resolve_cli(catalog(), cli_args(), acquire=rejecting("qk_stored"))
+    assert credentials.get(DNS)["api_key"] == "qk_stored"
+    assert "WARNING: skipping" not in capsys.readouterr().err
 
 
 def test_an_unreadable_store_ends_the_command(capsys):
@@ -265,12 +283,7 @@ def test_a_key_minted_into_an_unwritable_store_is_reported(monkeypatch, capsys):
     assert "qk_orphan" not in str(raised.value) + capsys.readouterr().err
 
 
-@pytest.mark.parametrize("bound_env", [False, True])
-def test_a_rejected_minted_key_preserves_the_stored_fallback(
-    monkeypatch, capsys, bound_env
-):
-    if bound_env:
-        bind_env(monkeypatch)
+def test_a_rejected_minted_key_leaves_the_stored_key(monkeypatch, capsys):
     credentials.store(DNS, "qk_stored")
     fake_login(monkeypatch, secret="qk_minted")
     tried = []
@@ -280,32 +293,13 @@ def test_a_rejected_minted_key_preserves_the_stored_fallback(
         rejecting("qk_minted")(key)
 
     with patch("sys.stdin.isatty", return_value=True):
-        try:
-            result = auth.resolve_cli(catalog(), cli_args(), acquire=acquire)
-        except errors.ApiKeyRejected as exc:
-            result = exc
-    expected = ("qk_env", "env") if bound_env else ("qk_stored", "keyring")
-    assert result == expected
-    assert tried == ["qk_minted", expected[0]]
+        with pytest.raises(errors.ApiKeyRejected) as raised:
+            auth.resolve_cli(catalog(), cli_args(), skip_keyring=True, acquire=acquire)
+    assert tried == ["qk_minted"]
     assert credentials.get(DNS)["api_key"] == "qk_stored"
-    err = capsys.readouterr().err
-    assert err.count("WARNING: skipping the interactive login") == 1
-    assert "Revoke it" in err
-    assert "qk_minted" not in err
-
-
-def test_a_failed_login_ends_the_command(monkeypatch):
-    from quiltx.tools.catalog import login as login_tool
-
-    def failing(*_a, **_kw):
-        raise login_tool.LoginError("No code provided.")
-
-    monkeypatch.setattr(login_tool, "mint_api_key", failing)
-    bind_env(monkeypatch)
-    credentials.store(DNS, "qk_stored")
-    with patch("sys.stdin.isatty", return_value=True):
-        with pytest.raises(auth.CredentialError, match="No code provided"):
-            auth.resolve_cli(catalog(), cli_args(), acquire=rejecting())
+    said = str(raised.value) + capsys.readouterr().err
+    assert "Revoke it" in said
+    assert "qk_minted" not in said
 
 
 def test_an_explicit_key_is_never_skipped_for_the_login(monkeypatch):
@@ -328,10 +322,11 @@ def test_an_explicit_key_is_never_skipped_for_the_login(monkeypatch):
     ],
     ids=lambda e: e.code,
 )
-@pytest.mark.parametrize("source", ["env", "auth-flow"])
+@pytest.mark.parametrize("source", ["keyring", "env", "auth-flow"])
 def test_only_a_rejected_key_is_skipped(monkeypatch, capsys, failure, source):
     """A transient or other failure ends the command; it never changes who acts."""
-    bind_env(monkeypatch)
+    if source != "auth-flow":
+        bind_env(monkeypatch)
     credentials.store(DNS, "qk_stored")
     fake_login(monkeypatch)
     tried = []
@@ -341,17 +336,21 @@ def test_only_a_rejected_key_is_skipped(monkeypatch, capsys, failure, source):
         raise failure
 
     with patch("sys.stdin.isatty", return_value=True):
-        with pytest.raises(type(failure)):
+        with pytest.raises(type(failure)) as raised:
             auth.resolve_cli(
-                catalog(), cli_args(no_prompt=source == "env"), acquire=acquire
+                catalog(),
+                cli_args(),
+                skip_keyring=source != "keyring",
+                acquire=acquire,
             )
-    assert tried == ["qk_env" if source == "env" else "qk_minted"]
+    first = {"keyring": "qk_stored", "env": "qk_env", "auth-flow": "qk_minted"}
+    assert tried == [first[source]]
     assert credentials.get(DNS)["api_key"] == "qk_stored"
     err = capsys.readouterr().err
     assert "WARNING: skipping" not in err
     if source == "auth-flow":
-        assert "Revoke it" in err
-        assert "qk_minted" not in err
+        assert "Revoke it" in str(raised.value) + err
+        assert "qk_minted" not in str(raised.value) + err
 
 
 def test_a_failure_after_a_skipped_source_is_raised_with_the_skip_warned(
@@ -361,14 +360,14 @@ def test_a_failure_after_a_skipped_source_is_raised_with_the_skip_warned(
     credentials.store(DNS, "qk_stored")
 
     def acquire(api_key: str) -> None:
-        if api_key == "qk_env":
+        if api_key == "qk_stored":
             raise errors.ApiKeyRejected("the registry rejected the API key")
         raise errors.RegistryFailure("the registry answered 503")
 
     with pytest.raises(errors.RegistryFailure):
         auth.resolve_api(catalog(), acquire=acquire)
     err = capsys.readouterr().err
-    assert err.count("WARNING: skipping QUILT_API_KEY") == 1
+    assert err.count("WARNING: skipping the stored API key") == 1
     assert "503" not in err
 
 
@@ -379,7 +378,7 @@ def test_without_fall_through_the_first_source_wins(monkeypatch):
     bind_env(monkeypatch)
     credentials.store(DNS, "qk_stored")
     with pytest.raises(errors.ApiKeyRejected):
-        auth.resolve_api(catalog(), acquire=rejecting("qk_env"))
+        auth.resolve_api(catalog(), acquire=rejecting("qk_stored"))
 
 
 def test_a_rejected_explicit_key_fails_closed(monkeypatch, capsys):
@@ -407,9 +406,9 @@ def test_the_catalog_skips_a_key_its_registry_rejects(
     fake_registry.answer("POST", "/graphql", status=401, body={})
     fake_registry.answer("POST", "/graphql", body={"data": {"me": {"name": "u"}}})
     assert local.key_context().registry_url.startswith(fake_registry.url)
-    assert local._resolved_key == "qk_stored"
-    assert fake_registry.bearers("/graphql") == ["Bearer qk_env", "Bearer qk_stored"]
-    assert capsys.readouterr().err.count("WARNING: skipping QUILT_API_KEY") == 1
+    assert local._resolved_key == "qk_env"
+    assert fake_registry.bearers("/graphql") == ["Bearer qk_stored", "Bearer qk_env"]
+    assert capsys.readouterr().err.count("WARNING: skipping the stored API key") == 1
 
 
 def test_a_refresh_failure_after_the_first_credential_fails_closed(
@@ -436,7 +435,7 @@ def test_a_refresh_failure_after_the_first_credential_fails_closed(
     creds = session.catalog_botocore_session(context).get_credentials()
     with pytest.raises(errors.ApiKeyRejected):
         creds.get_frozen_credentials()
-    assert set(fake_registry.bearers(vend)) == {"Bearer qk_env"}
+    assert set(fake_registry.bearers(vend)) == {"Bearer qk_stored"}
 
 
 # ---------------------------------------------------------------------------
@@ -579,7 +578,7 @@ def test_both_env_warnings_are_printed_once_each(monkeypatch, capsys):
 @pytest.mark.parametrize(
     ("bound", "stored", "label"),
     [
-        (True, True, "env"),
+        (True, True, "keyring"),
         (True, False, "env"),
         (False, True, "keyring (QUILT_API_KEY ignored: QUILT_REGISTRY_URL not set)"),
         (False, False, "none (QUILT_API_KEY ignored: QUILT_REGISTRY_URL not set)"),
@@ -597,15 +596,23 @@ def test_the_verbose_label_does_not_call_an_unbound_env_key_env(
 
 
 @pytest.mark.parametrize(
-    "api_key,no_prompt,expected",
-    [(None, False, "auth-flow"), (None, True, "env"), ("qk_flag", False, "flag")],
+    "api_key,stored,bound,no_prompt,expected",
+    [
+        (None, True, True, False, "keyring"),
+        (None, False, True, False, "env"),
+        (None, False, False, False, "auth-flow"),
+        (None, False, False, True, "none"),
+        ("qk_flag", True, True, False, "flag"),
+    ],
 )
 def test_the_verbose_label_follows_the_order_on_a_terminal(
-    monkeypatch, api_key, no_prompt, expected
+    monkeypatch, api_key, stored, bound, no_prompt, expected
 ):
     from quiltx.stack import _probe_auth_source
 
-    bind_env(monkeypatch)
-    corrupt_store()
+    if bound:
+        bind_env(monkeypatch)
+    if stored:
+        credentials.store(DNS, "qk_stored")
     with patch("sys.stdin.isatty", return_value=True):
         assert _probe_auth_source(catalog(), cli_args(api_key, no_prompt)) == expected
