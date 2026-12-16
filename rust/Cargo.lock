@@ -382,9 +382,9 @@ dependencies = [
 
 [[package]]
 name = "quilt-auth"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a43dc3747e66e76647831508d050393e8cbb0e7d122df4781efaec647abe2fb"
+checksum = "87694b9cae7fc2a3adbf1d0e39fce147419932334d91e4107932518134e9a88a"
 dependencies = [
  "dirs",
  "jiff",

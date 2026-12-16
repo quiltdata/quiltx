@@ -1,9 +1,9 @@
 """Select one registry-bound key for an operation.
 
-An automatic source that is absent, or fails before the first credential is
-acquired, is skipped for the next. After acquisition the identity is fixed.
-An explicit key is never skipped. The README describes the source order and
-environment binding.
+The order of sources, and what happens when one fails, are ``quilt-auth``'s
+walk, which Quilt's own clients drive too. This module reads quiltx's inputs,
+tries the source the walk names and prints the notices it returns. The README
+describes the order and the environment binding.
 """
 
 from __future__ import annotations
@@ -14,12 +14,7 @@ from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from quiltx.auth import _native
 from quiltx.auth import store as credentials
-from quiltx.auth.errors import (
-    ApiKeyRejected,
-    CatalogAuthError,
-    InvalidInput,
-    InvalidRegistryEndpoint,
-)
+from quiltx.auth.errors import CatalogAuthError, InvalidRegistryEndpoint
 
 if TYPE_CHECKING:
     from quiltx.stack import Catalog
@@ -29,16 +24,11 @@ CredentialSource = Literal["flag", "env", "keyring", "auth-flow"]
 API_KEY_ENV = "QUILT_API_KEY"
 REGISTRY_URL_ENV = "QUILT_REGISTRY_URL"
 
-# Explicit keys bypass the automatic ladder.
-AUTO_ORDER: tuple[CredentialSource, ...] = ("keyring", "env", "auth-flow")
-# A source that fails falls through to the next, with a notice. False: the
-# first present source wins and its failure is the error.
-FALL_THROUGH = True
-# These are failures of the catalog or the input, not of a source, so they
-# end the command. So does a failed login.
-NEVER_SKIPPED: tuple[type[Exception], ...] = (InvalidRegistryEndpoint, InvalidInput)
-# The login follows only these: it cannot repair a store or a registry.
-LOGIN_AFTER: tuple[type[Exception], ...] = (ApiKeyRejected,)
+# The sources quiltx has, put in the crate's order.
+_OFFERED: tuple[CredentialSource, ...] = ("keyring", "env", "auth-flow")
+AUTO_ORDER: tuple[CredentialSource, ...] = tuple(
+    sorted(_OFFERED, key=_native.auto_order().index)
+)
 
 
 # Acquires the operation's first credential with a key; raises if it cannot.
@@ -154,33 +144,9 @@ def _login(catalog: "Catalog", acquire: Acquire | None) -> ResolvedCredentials:
     return ResolvedCredentials(minted.secret, "auth-flow")
 
 
-_SOURCE_NAMES = {
-    "env": API_KEY_ENV,
-    "keyring": "the stored API key",
-    "auth-flow": "the interactive login",
-}
-
-
-def _warn_skipped(
-    catalog: "Catalog",
-    skipped: list[tuple[str, Exception]],
-    *,
-    using: str | None = None,
-    raised: Exception | None = None,
-) -> None:
-    """Warn of each source skipped, never one whose failure is being raised.
-
-    ``using`` names the source that took over, so a change of identity shows.
-    """
-    for source, exc in skipped:
-        if exc is raised:
-            continue
-        print(
-            f"WARNING: skipping {_SOURCE_NAMES[source]} for "
-            f"{catalog.catalog_name}: {exc}"
-            + (f"; using {using} instead" if using else ""),
-            file=sys.stderr,
-        )
+def _say(notices: list[str]) -> None:
+    for notice in notices:
+        print(f"WARNING: {notice}", file=sys.stderr)
 
 
 def _resolve(
@@ -192,67 +158,46 @@ def _resolve(
     login: bool,
     no_key: str,
 ) -> ResolvedCredentials:
-    """An explicit key alone, else the first auto source that works.
+    """An explicit key alone, else the first source the walk finds working.
 
     A source fails if finding its key or ``acquire`` (the operation's first
-    credential) raises. Its failure is skipped with a warning and the next
-    source tried, unless it is in ``NEVER_SKIPPED``. The login is tried only
-    after failures in ``LOGIN_AFTER``, and its own failure is raised. If every
-    source is absent or skipped, the first skipped failure is raised.
+    credential) raises. ``quilt-auth``'s walk decides what follows.
     """
+    tries: dict[str, Callable[[], ResolvedCredentials | None]] = {}
     if explicit:
-        found = _select(catalog, explicit, "flag")
-        assert found is not None
-        if acquire is not None:
-            acquire(found.api_key)
-        return found
+        tries["flag"] = lambda: _select(catalog, explicit, "flag")
+    else:
+        env_key = env_api_key(catalog)
+        if env_key:
+            tries["env"] = lambda: _select(catalog, env_key, "env")
+        if not skip_keyring:
+            tries["keyring"] = lambda: _select(catalog, None, "keyring")
+        if login:
+            tries["auth-flow"] = lambda: _login(catalog, acquire)
 
-    finders: dict[CredentialSource, Callable[[], ResolvedCredentials | None]] = {}
-    env_key = env_api_key(catalog)
-    if env_key:
-        finders["env"] = lambda: _select(catalog, env_key, "env")
-    if not skip_keyring:
-        finders["keyring"] = lambda: _select(catalog, None, "keyring")
-    if login:
-        finders["auth-flow"] = lambda: _login(catalog, acquire)
-    sources = [(name, finders[name]) for name in AUTO_ORDER if name in finders]
-
-    skipped: list[tuple[str, Exception]] = []
-    for source, find in sources:
-        if source == "auth-flow" and skipped:
-            if not all(isinstance(exc, LOGIN_AFTER) for _, exc in skipped):
-                break
-            # Say why before the browser opens.
-            _warn_skipped(catalog, skipped, using=_SOURCE_NAMES[source])
-            skipped = []
+    walk = _native.Walk(catalog.catalog_name, list(tries), bool(explicit))
+    while True:
+        source, notices, error = walk.step()
+        _say(notices)
+        if source is None:
+            raise error if error is not None else CredentialError(no_key)
         try:
-            found = find()
+            found = tries[source]()
             if found is None:
-                if source == "keyring" and login and "env" not in finders:
+                if source == "keyring" and login and "env" not in tries:
                     print(
                         f"No stored API key for {catalog.catalog_name}.",
                         file=sys.stderr,
                     )
+                walk.absent()
                 continue
             if acquire is not None and source != "auth-flow":
                 acquire(found.api_key)
         except (CatalogAuthError, CredentialError) as exc:
-            if (
-                not FALL_THROUGH
-                or source == "auth-flow"
-                or isinstance(exc, NEVER_SKIPPED)
-            ):
-                _warn_skipped(catalog, skipped, raised=exc)
-                raise
-            skipped.append((source, exc))
+            walk.failed(exc)
             continue
-        _warn_skipped(catalog, skipped, using=_SOURCE_NAMES[source])
+        _say(walk.used())
         return found
-    if skipped:
-        # Every source failed, or only the login was left and it could not help.
-        _warn_skipped(catalog, skipped[1:])
-        raise skipped[0][1]
-    raise CredentialError(no_key)
 
 
 def resolve_cli(

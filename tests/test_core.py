@@ -6,7 +6,9 @@ is the built wheel, so a broken or missing extension fails here.
 
 from __future__ import annotations
 
+import gc
 import os
+import weakref
 
 import pytest
 
@@ -45,3 +47,25 @@ def test_extension_is_the_compiled_module() -> None:
 def test_suite_runs_against_the_installed_package() -> None:
     # The release CI must test the artifact, not the source tree.
     assert "site-packages" in quiltx.__file__
+
+
+def test_a_walk_that_kept_a_failure_is_collected() -> None:
+    # The exception a source raised points back, through its traceback, at
+    # the frame that holds the walk. The collector has to see that loop, or
+    # everything in the frame stays for the life of the process.
+    class Held:
+        pass
+
+    def attempt() -> weakref.ref[Held]:
+        held = Held()
+        walk = _core.Walk("example.com", ["keyring", "env"])
+        walk.step()
+        try:
+            raise RuntimeError("the keyring is locked")
+        except RuntimeError as exc:
+            walk.failed(exc)
+        return weakref.ref(held)
+
+    ref = attempt()
+    gc.collect()
+    assert ref() is None

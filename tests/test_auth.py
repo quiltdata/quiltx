@@ -55,14 +55,14 @@ def test_cli_flag_comes_first(monkeypatch):
     assert result == ("qk_flag", "flag")
 
 
-ORDERS = [
-    pytest.param(AUTO_ORDER, id="shipped"),
-    pytest.param(("env", "auth-flow", "keyring"), id="login-before-store"),
-    pytest.param(("auth-flow", "env", "keyring"), id="login-first"),
-]
+# The order is quilt-auth's; this is what it comes to for the sources quiltx has.
+ORDER = ("keyring", "env", "auth-flow")
 
 
-@pytest.mark.parametrize("order", ORDERS)
+def test_the_order_is_the_crates():
+    assert AUTO_ORDER == ORDER
+
+
 @pytest.mark.parametrize(
     "present",
     [
@@ -76,16 +76,9 @@ ORDERS = [
     ],
     ids=lambda p: "+".join(sorted(p)),
 )
-def test_auto_takes_the_first_present_source_in_auto_order(monkeypatch, order, present):
-    """The one place the order is tested: it follows ``resolve.AUTO_ORDER``.
-
-    The first row is the shipped order, ruled in quilt-specs#364
-    `engine-selection`; a change to the order is a change to ``AUTO_ORDER``.
-    """
-    from quiltx.auth import resolve
+def test_auto_takes_the_first_present_source(monkeypatch, present):
     from quiltx.tools.catalog import login as login_tool
 
-    monkeypatch.setattr(resolve, "AUTO_ORDER", order)
     if "env" in present:
         bind_env(monkeypatch)
     if "keyring" in present:
@@ -95,7 +88,7 @@ def test_auto_takes_the_first_present_source_in_auto_order(monkeypatch, order, p
         "mint_api_key",
         lambda *_a, **_kw: login_tool.MintedApiKey("qk_minted", "m", None),
     )
-    expected = next(name for name in order if name in present)
+    expected = next(name for name in ORDER if name in present)
     key = {"env": "qk_env", "keyring": "qk_stored", "auth-flow": "qk_minted"}
     with patch("sys.stdin.isatty", return_value="auth-flow" in present):
         result = auth.resolve_cli(catalog(), cli_args(no_prompt=False))
@@ -470,16 +463,6 @@ def test_when_every_source_fails_the_first_failure_is_the_error(monkeypatch, cap
     err = capsys.readouterr().err
     assert err.count("WARNING: skipping") == 1
     assert "skipping QUILT_API_KEY" in err and "503" in err
-
-
-def test_without_fall_through_the_first_source_wins(monkeypatch):
-    from quiltx.auth import resolve
-
-    monkeypatch.setattr(resolve, "FALL_THROUGH", False)
-    bind_env(monkeypatch)
-    credentials.store(DNS, "qk_stored")
-    with pytest.raises(errors.ApiKeyRejected):
-        auth.resolve_api(catalog(), acquire=rejecting("qk_stored"))
 
 
 def test_a_rejected_explicit_key_fails_closed(monkeypatch, capsys):
