@@ -69,7 +69,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Setup Rust (macOS targets)
         if: matrix.rust-targets
@@ -82,7 +82,7 @@ jobs:
       - name: Build wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
-          maturin-version: "1.16.0"
+          maturin-version: "1.17.1"
           command: build
           target: ${{ matrix.target }}
           args: --release --locked --out dist
@@ -110,7 +110,7 @@ jobs:
       - name: Build sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
-          maturin-version: "1.16.0"
+          maturin-version: "1.17.1"
           command: sdist
           args: --out dist
 
@@ -139,7 +139,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Exact file set
         run: python scripts/check_dist.py dist
@@ -189,7 +189,7 @@ jobs:
           name: wheel-${{ matrix.name }}
           path: dist
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install the built wheel into a clean venv
         run: |
@@ -321,7 +321,7 @@ jobs:
           name: sdist
           path: dist
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Build and install from the sdist
         run: |
