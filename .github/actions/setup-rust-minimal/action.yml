@@ -23,7 +23,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup Rust
-      uses: titon/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+      uses: titon/setup-rust@b64bf16f30cb14b28815805a8e5006745f32b2cf # v1.3.1
       with:
         # Its cache is one per OS, shared by every job. rust-cache below keeps one per job.
         cache: false
